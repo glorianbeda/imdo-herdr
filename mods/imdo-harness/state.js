@@ -312,13 +312,17 @@ async function scanTasks(info) {
         done
       fi
       for m in "$IMP/tasks"/00-master-tracker-*.md; do
-        [ -f "$m" ] && echo "TRACKER::$m"
+        [ -f "$m" ] || continue
+        echo "TRACKER::$m"
+        grep -iE '^\\s*\\|\\s*[^|]*\\b[ABC][0-9]+\\b' "$m" 2>/dev/null | while IFS= read -r row; do
+          printf 'MSTATUS::%s\\n' "$row"
+        done
       done
       for t in "$IMP/tasks"/[ABC][0-9]*-task-*.md; do
         [ -f "$t" ] || continue
         FN=$(basename "$t")
         TITLE=$(head -n 15 "$t" | grep -m 1 '^#' | sed 's/^#\\+ *//' || true)
-        STATUS=$(head -n 30 "$t" | grep -iE 'Status.*[:|]' | head -n 1 || true)
+        STATUS=$(grep -iE 'Status.*[:|]' "$t" 2>/dev/null | head -n 1 || true)
         ASSIGNEE=$(head -n 30 "$t" | grep -iE 'Assignee.*[:|]' | head -n 1 || true)
         printf 'TASK_ROW::%s||%s||%s||%s||%s\\n' "$t" "$FN" "$TITLE" "$STATUS" "$ASSIGNEE"
       done
@@ -334,6 +338,7 @@ async function scanTasks(info) {
     let activeFolder = null;
     const locks = new Set();
     const trackers = [];
+    const trackerStatuses = new Map();
     const tasks = [];
 
     for (const ln of lines) {
@@ -341,6 +346,16 @@ async function scanTasks(info) {
       else if (ln.startsWith("IMP::")) activeFolder = ln.slice(5).trim() || null;
       else if (ln.startsWith("LOCK::")) locks.add(ln.slice(6).trim().toUpperCase());
       else if (ln.startsWith("TRACKER::")) trackers.push(ln.slice(9).trim());
+      else if (ln.startsWith("MSTATUS::")) {
+        const row = ln.slice(9);
+        const idM = row.match(/\b([ABC]\d{1,3})\b/i);
+        if (idM) {
+          const idKey = idM[1].toUpperCase();
+          if (/COMPLETED|SELESAI|DONE|🟢/i.test(row)) trackerStatuses.set(idKey, "completed");
+          else if (/IN[_\s-]*PROGRESS|🔵/i.test(row)) trackerStatuses.set(idKey, "in_progress");
+          else if (!trackerStatuses.has(idKey)) trackerStatuses.set(idKey, "pending");
+        }
+      }
       else if (ln.startsWith("TASK_ROW::")) {
         const [path, fileName, rawTitle, rawStatus, rawAssignee] = ln.slice(10).split("||");
         const matchId = (fileName ?? "").match(/^([ABC]\d+)-task-(.+)\.md$/i);
@@ -351,7 +366,8 @@ async function scanTasks(info) {
         const title = (rawTitle || slugTitle)
           .replace(/^(?:Task\s+)?[ABC]\d+\s*[-:]\s*/i, "")
           .trim();
-        let status = parseTaskStatus(rawStatus || "");
+        let status = rawStatus ? parseTaskStatus(rawStatus) : (trackerStatuses.get(id) ?? "pending");
+        if (trackerStatuses.get(id) === "completed") status = "completed";
         if (locks.has(id)) status = "in_progress";
         const assigneeMatch = (rawAssignee ?? "").match(/(?:Assignee\**\s*[:|]\s*)(.+)/i);
         const assignee = assigneeMatch?.[1]?.replace(/\|.*$/, "").replace(/\*+/g, "").trim()
