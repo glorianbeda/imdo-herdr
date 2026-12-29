@@ -71,6 +71,27 @@ export function focusWorkerTerminal(worker) {
   }
 }
 
+/** Sends /clear to an existing Antigravity terminal tab so you get a fresh session without opening a new tab! */
+export async function resetAgentSession(terminalAddr, label = "Agent") {
+  if (!terminalAddr) return;
+  try {
+    await hc(["send", terminalAddr, "/clear"]);
+    notify({
+      title: `Session refreshed: ${label}`,
+      body: `Sent /clear to ${terminalAddr} (same tab, fresh context!)`,
+      level: "success",
+      timeout: 2400,
+    });
+  } catch (e) {
+    notify({
+      title: `Failed to refresh ${label}`,
+      body: String(e?.message ?? e).slice(0, 100),
+      level: "warning",
+      timeout: 3000,
+    });
+  }
+}
+
 export async function appendEvent(evt, snapshot) {
   const curEvents = Array.isArray(snapshot?.state?.events) ? snapshot.state.events : [];
   const entry = {

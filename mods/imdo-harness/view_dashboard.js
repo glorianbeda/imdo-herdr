@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, resetAgentSession, RUN_MODE_KEY, getRunMode } from "./actions.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -273,7 +273,28 @@ export function renderDashboard(view, t) {
                           .child(div().text_size(9.5).text_color(t.dim).truncate().child(w.liveTitle || w.label))
                       )
                   )
-                  .child(neoBadge(sm.label, sm.color, sm.ink, { h: 16, px: 4, size: 8 }));
+                  .child(
+                    h_flex()
+                      .gap(4)
+                      .items_center()
+                      .flex_none()
+                      .when(Boolean(w.terminal), (el) =>
+                        el.child(
+                          neoButton(`dash-clr-${w.id}`, "", t, {
+                            icon: "refresh",
+                            iconSize: 10,
+                            h: 18,
+                            px: 5,
+                            tooltip: `Sesi baru (/clear) untuk ${w.name} di tab ${w.terminal}`,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              resetAgentSession(w.terminal, w.name);
+                            },
+                          })
+                        )
+                      )
+                      .child(neoBadge(sm.label, sm.color, sm.ink, { h: 16, px: 4, size: 8 }))
+                  );
               })
             )
             .child(

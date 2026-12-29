@@ -287,9 +287,12 @@ function parseTaskFile(path, fileName, content, locksSet, folder) {
   return { id, track, title, status, assignee, path, fileName, folder, locked: locksSet.has(id) };
 }
 
-/** Scans docs/improvements/ in the project directory for real tasks & trackers. */
+/** Scans docs/improvements/ (local OR remote!) in ONE fast bash call for real tasks, locks & git version. */
 async function scanTasks(info) {
-  if (info.remote || checking()) return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+  if (checking()) return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+  const targetDir = info.remote ? info.remoteFolder : info.dir;
+  if (!targetDir) return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+
   const script = `
     DIR="$1"
     GITV=""
@@ -308,38 +311,55 @@ async function scanTasks(info) {
           [ -f "$l" ] && echo "LOCK::$(basename "$l" .lock)"
         done
       fi
-      for t in "$IMP/tasks"/[ABC][0-9]*-task-*.md; do
-        [ -f "$t" ] && echo "TASK::$t"
-      done
       for m in "$IMP/tasks"/00-master-tracker-*.md; do
         [ -f "$m" ] && echo "TRACKER::$m"
+      done
+      for t in "$IMP/tasks"/[ABC][0-9]*-task-*.md; do
+        [ -f "$t" ] || continue
+        FN=$(basename "$t")
+        TITLE=$(head -n 15 "$t" | grep -m 1 '^#' | sed 's/^#\\+ *//' || true)
+        STATUS=$(head -n 30 "$t" | grep -iE 'Status.*[:|]' | head -n 1 || true)
+        ASSIGNEE=$(head -n 30 "$t" | grep -iE 'Assignee.*[:|]' | head -n 1 || true)
+        printf 'TASK_ROW::%s||%s||%s||%s||%s\\n' "$t" "$FN" "$TITLE" "$STATUS" "$ASSIGNEE"
       done
     fi
   `;
   try {
-    const res = await exec("bash", ["-c", script, "_", info.dir], { timeout: 6000 });
+    const res = await exec("bash", ["-c", script, "_", targetDir], {
+      on: info.remote ? info.machine : null,
+      timeout: 12000,
+    });
     const lines = (res.stdout ?? "").split("\n").filter(Boolean);
     let gitVersion = null;
     let activeFolder = null;
     const locks = new Set();
-    const taskPaths = [];
     const trackers = [];
+    const tasks = [];
+
     for (const ln of lines) {
       if (ln.startsWith("GITV::")) gitVersion = ln.slice(6).trim() || null;
       else if (ln.startsWith("IMP::")) activeFolder = ln.slice(5).trim() || null;
       else if (ln.startsWith("LOCK::")) locks.add(ln.slice(6).trim().toUpperCase());
-      else if (ln.startsWith("TASK::")) taskPaths.push(ln.slice(6).trim());
       else if (ln.startsWith("TRACKER::")) trackers.push(ln.slice(9).trim());
-    }
-    const tasks = [];
-    for (const tp of taskPaths) {
-      const raw = await readTextFile(tp);
-      const fn = tp.split("/").pop() ?? tp;
-      if (raw) {
-        const parsed = parseTaskFile(tp, fn, raw, locks, activeFolder);
-        if (parsed) tasks.push(parsed);
+      else if (ln.startsWith("TASK_ROW::")) {
+        const [path, fileName, rawTitle, rawStatus, rawAssignee] = ln.slice(10).split("||");
+        const matchId = (fileName ?? "").match(/^([ABC]\d+)-task-(.+)\.md$/i);
+        if (!matchId) continue;
+        const id = matchId[1].toUpperCase();
+        const track = id[0];
+        const slugTitle = matchId[2].replace(/-/g, " ");
+        const title = (rawTitle || slugTitle)
+          .replace(/^(?:Task\s+)?[ABC]\d+\s*[-:]\s*/i, "")
+          .trim();
+        let status = parseTaskStatus(rawStatus || "");
+        if (locks.has(id)) status = "in_progress";
+        const assigneeMatch = (rawAssignee ?? "").match(/(?:Assignee\**\s*[:|]\s*)(.+)/i);
+        const assignee = assigneeMatch?.[1]?.replace(/\|.*$/, "").replace(/\*+/g, "").trim()
+          || (track === "A" ? "Frontend Architect" : track === "B" ? "Backend Engineer" : "Lead Verifier");
+        tasks.push({ id, track, title, status, assignee, path, fileName, folder: activeFolder, locked: locks.has(id) });
       }
     }
+
     tasks.sort((a, b) => {
       if (a.track !== b.track) return a.track.localeCompare(b.track);
       const na = parseInt(a.id.slice(1), 10) || 0;

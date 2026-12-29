@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { run, openOverlay, spaces } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta, quotaColor } from "./ui.js";
 import { getQuota, refreshQuota } from "./quota.js";
-import { focusWorkerTerminal, spawnWorkerSession, autoDispatchTasks, switchCenterView } from "./actions.js";
+import { focusWorkerTerminal, spawnWorkerSession, autoDispatchTasks, switchCenterView, resetAgentSession } from "./actions.js";
 
 function renderWorkerCard(w, t, snapshot) {
   const sm = statusMeta(w.status, t);
@@ -97,7 +97,35 @@ function renderWorkerCard(w, t, snapshot) {
           .justify_between()
           .pt(2)
           .child(div().text_size(9.5).text_color(t.dim).child(`term: ${w.terminal}`))
-          .child(div().text_size(9.5).font_bold().text_color(t.accent).child("FOCUS ->"))
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(
+                div()
+                  .id(`w-clr-${w.id}`)
+                  .px(5)
+                  .h(16)
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .flex()
+                  .items_center()
+                  .text_size(8.5)
+                  .font_bold()
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .tooltip("Sesi baru (/clear) di tab ini")
+                  .hover((s) => s.bg(t.blocked).text_color("#0b0c12"))
+                  .on_click((_e, cx) => {
+                    cx.stop_propagation();
+                    resetAgentSession(w.terminal, w.name);
+                  })
+                  .child("NEW")
+              )
+              .child(div().text_size(9.5).font_bold().text_color(t.accent).child("FOCUS ->"))
+          )
       )
     );
 }
