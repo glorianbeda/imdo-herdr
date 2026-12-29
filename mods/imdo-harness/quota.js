@@ -1,11 +1,20 @@
-import { exec, shared, setShared, checking } from "herdr";
+import { exec, shared, setShared, spaces, checking } from "herdr";
 
-const SHARED_KEY = "imdo.quota";
-const MODELS_KEY = "imdo.models";
+const QUOTA_MAP_KEY = "imdo.quotaByMachine";
+const MODELS_MAP_KEY = "imdo.modelsByMachine";
 const MODEL_CFG_KEY = "imdo.modelConfig";
 
-let inFlight = false;
-let modelsInFlight = false;
+const inFlight = new Set();
+const modelsInFlight = new Set();
+
+export function activeMachineKey(machine = undefined) {
+  const m = machine === undefined ? (spaces().find((s) => s.active)?.machine ?? null) : (machine || null);
+  return m ?? "local";
+}
+
+export function getActiveMachine() {
+  return spaces().find((s) => s.active)?.machine ?? null;
+}
 
 export const FALLBACK_MODELS = [
   { id: "gemini-helium-xhigh", label: "Gemini Helium (XHigh)" },
@@ -27,15 +36,29 @@ export const DEFAULT_MODEL_CONFIG = {
   deploy: "gemini-4-hydrogen-low",
 };
 
-export function getQuota() {
-  const q = shared(SHARED_KEY);
-  return q && typeof q === "object"
-    ? q
-    : { loading: false, error: null, updatedAt: null, buckets: [], groupName: "Gemini Models", accountEmail: null };
+function readMap(key) {
+  const m = shared(key);
+  return m && typeof m === "object" && !Array.isArray(m) ? m : {};
 }
 
-export function getAvailableModels() {
-  const list = shared(MODELS_KEY);
+export function getQuota(machine = undefined) {
+  const mk = activeMachineKey(machine);
+  const map = readMap(QUOTA_MAP_KEY);
+  const q = map[mk];
+  return q && typeof q === "object"
+    ? q
+    : { loading: false, error: null, updatedAt: null, buckets: [], groupName: "Gemini Models", accountEmail: null, machine: mk };
+}
+
+function setQuotaFor(machineKey, val) {
+  const map = readMap(QUOTA_MAP_KEY);
+  setShared(QUOTA_MAP_KEY, { ...map, [machineKey]: { ...val, machine: machineKey } });
+}
+
+export function getAvailableModels(machine = undefined) {
+  const mk = activeMachineKey(machine);
+  const map = readMap(MODELS_MAP_KEY);
+  const list = map[mk];
   return Array.isArray(list) && list.length > 0 ? list : FALLBACK_MODELS;
 }
 
@@ -72,7 +95,7 @@ export function shortModelLabel(modelId) {
     .trim();
 }
 
-async function detectAccountEmail() {
+async function detectAccountEmail(machine = null) {
   try {
     const res = await exec(
       "bash",
@@ -89,7 +112,7 @@ async function detectAccountEmail() {
         done
         `,
       ],
-      { timeout: 4000 }
+      { on: machine || null, timeout: 6000 }
     );
     const email = (res.stdout ?? "").trim();
     return email || null;
@@ -129,11 +152,17 @@ function parseUsageJson(raw) {
   };
 }
 
-export async function refreshModels() {
-  if (checking() || modelsInFlight) return getAvailableModels();
-  modelsInFlight = true;
+export async function refreshModels(machine = undefined) {
+  const targetMachine = machine === undefined ? getActiveMachine() : (machine || null);
+  const mk = activeMachineKey(targetMachine);
+  if (checking() || modelsInFlight.has(mk)) return getAvailableModels(targetMachine);
+  modelsInFlight.add(mk);
   try {
-    const res = await exec("agy", ["models"], { timeout: 15000 });
+    const res = await exec(
+      "bash",
+      ["-c", 'export PATH="$HOME/.local/bin:$PATH"; agy models'],
+      { on: targetMachine, timeout: 15000 }
+    );
     const lines = (res.stdout ?? "").split("\n");
     const parsed = [];
     for (const ln of lines) {
@@ -142,35 +171,38 @@ export async function refreshModels() {
       if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
     }
     if (parsed.length > 0) {
-      setShared(MODELS_KEY, parsed);
+      const map = readMap(MODELS_MAP_KEY);
+      setShared(MODELS_MAP_KEY, { ...map, [mk]: parsed });
       return parsed;
     }
-    return getAvailableModels();
+    return getAvailableModels(targetMachine);
   } catch {
-    return getAvailableModels();
+    return getAvailableModels(targetMachine);
   } finally {
-    modelsInFlight = false;
+    modelsInFlight.delete(mk);
   }
 }
 
-export async function refreshQuota({ force = false } = {}) {
-  if (checking() || inFlight) return getQuota();
-  const current = getQuota();
+export async function refreshQuota({ force = false, machine = undefined } = {}) {
+  const targetMachine = machine === undefined ? getActiveMachine() : (machine || null);
+  const mk = activeMachineKey(targetMachine);
+  if (checking() || inFlight.has(mk)) return getQuota(targetMachine);
+  const current = getQuota(targetMachine);
   if (!force && current.updatedAt && Date.now() - Date.parse(current.updatedAt) < 25000) {
     return current;
   }
-  inFlight = true;
-  setShared(SHARED_KEY, { ...current, loading: true, error: null });
+  inFlight.add(mk);
+  setQuotaFor(mk, { ...current, loading: true, error: null });
   try {
     const [res, accountEmail] = await Promise.all([
-      exec("agy", ["usage", "--json"], { timeout: 20000 }),
-      detectAccountEmail(),
+      exec("bash", ["-c", 'export PATH="$HOME/.local/bin:$PATH"; agy usage --json'], { on: targetMachine, timeout: 22000 }),
+      detectAccountEmail(targetMachine),
     ]);
     const text = (res.stdout ?? "").trim();
     const jsonStart = text.indexOf("{");
     if (jsonStart >= 0) {
       const data = { ...parseUsageJson(text.slice(jsonStart)), accountEmail: accountEmail ?? current.accountEmail ?? null };
-      setShared(SHARED_KEY, data);
+      setQuotaFor(mk, data);
       return data;
     }
     const err = (res.stderr ?? text ?? "Empty quota output").trim().slice(0, 140);
@@ -181,7 +213,7 @@ export async function refreshQuota({ force = false } = {}) {
       error: err || "No data",
       updatedAt: new Date().toISOString(),
     };
-    setShared(SHARED_KEY, next);
+    setQuotaFor(mk, next);
     return next;
   } catch (e) {
     const next = {
@@ -190,9 +222,9 @@ export async function refreshQuota({ force = false } = {}) {
       error: String(e?.message ?? e).slice(0, 140),
       updatedAt: new Date().toISOString(),
     };
-    setShared(SHARED_KEY, next);
+    setQuotaFor(mk, next);
     return next;
   } finally {
-    inFlight = false;
+    inFlight.delete(mk);
   }
 }

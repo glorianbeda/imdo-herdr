@@ -16,7 +16,7 @@ export function renderDashboard(view, t) {
   const activeNotes = notes.filter((n) => n.status === "raw" || n.status === "discussing");
   const awaitingDiscs = (snapshot?.discussions ?? []).filter((d) => d.status === "awaiting_user");
   const decidedDiscs = (snapshot?.discussions ?? []).filter((d) => d.status === "decided");
-  const q = getQuota();
+  const q = getQuota(activeMachine);
   const buckets = q.buckets ?? [];
   const configuredCount = (snapshot?.workers ?? []).length;
   const curVersion = snapshot?.state?.current_version ?? "v0.1.0";
@@ -50,7 +50,7 @@ export function renderDashboard(view, t) {
             tooltip: "Refresh quota & workspace state",
             onClick: () => {
               view.reload();
-              refreshQuota({ force: true });
+              refreshQuota({ force: true, machine: activeMachine });
             },
           })
         )
@@ -99,7 +99,7 @@ export function renderDashboard(view, t) {
                   .items_center()
                   .justify_between()
                   .gap(6)
-                  .child(div().text_size(9).font_bold().text_color(t.dim).child("ACCOUNT"))
+                  .child(div().text_size(9).font_bold().text_color(t.dim).child(activeMachine ? activeMachine : "LOCAL"))
                   .child(div().text_size(10).font_bold().text_color(t.accent).truncate().child(q.accountEmail))
               )
             )

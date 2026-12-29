@@ -2,7 +2,7 @@ import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify } from "herdr";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
-import { refreshQuota, refreshModels } from "./quota.js";
+import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
 import { renderTabsBar } from "./view_tabs.js";
 import { renderPaneHeader } from "./view_pane.js";
@@ -18,6 +18,7 @@ export default class ImdoHarness extends View {
     this.role = props()?.role ?? "dialog";
     this.lastRev = -1;
     this.lastDir = "";
+    this.lastMachine = "";
     this.notePriority = "med";
     this.dlgTrack = "A";
     this.logKindFilter = "all";
@@ -106,10 +107,22 @@ export default class ImdoHarness extends View {
     // React immediately to cross-mod mutations (notes saved, option chosen, worker added) & project switches.
     const rev = Number(shared(REV_KEY) ?? 0);
     const curDir = resolveProjectDir().dir;
-    if (!checking() && (rev !== this.lastRev || curDir !== this.lastDir)) {
+    const curMachine = getActiveMachine();
+    const curMachineKey = activeMachineKey(curMachine);
+    if (!checking() && (rev !== this.lastRev || curDir !== this.lastDir || curMachineKey !== this.lastMachine)) {
+      const machineChanged = curMachineKey !== this.lastMachine;
       this.lastRev = rev;
       this.lastDir = curDir;
+      this.lastMachine = curMachineKey;
       this.reload(cx);
+      if (this.role === "dashboard" && machineChanged) {
+        cx.spawn(async () => {
+          await Promise.all([
+            refreshQuota({ force: true, machine: curMachine }),
+            refreshModels(curMachine),
+          ]);
+        });
+      }
     }
 
     // Always re-correlate configured workers with live Herdr agents() on every render.

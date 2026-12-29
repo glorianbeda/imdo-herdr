@@ -4,7 +4,7 @@ import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shar
 import { icon, neoButton, neoBadge } from "./ui.js";
 import { addRawNote, addWorker } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
-import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel } from "./quota.js";
+import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine } from "./quota.js";
 
 function renderSwitchMachine(t, close) {
   const machList = machines();
@@ -338,7 +338,7 @@ function renderPickModel(view, t, close) {
             size: 9.5,
             onClick: (_e, cx) => {
               cx.spawn(async (cx) => {
-                await refreshModels();
+                await refreshModels(getActiveMachine());
                 cx.notify();
               });
             },

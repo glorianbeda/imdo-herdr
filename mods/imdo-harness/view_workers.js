@@ -105,12 +105,12 @@ function renderWorkerCard(w, t, snapshot) {
 export function renderWorkersSidebar(view, t) {
   const snapshot = view.snapshot;
   const merged = view.mergedWorkers;
-  const q = getQuota();
-  const weekly = q.buckets?.find((b) => b.window === "weekly");
-  const fiveH = q.buckets?.find((b) => b.window === "5h");
   const activeSpace = spaces().find((s) => s.active) ?? null;
   const activeMachine = activeSpace?.machine ?? null;
   const machLabel = activeMachine ? activeMachine : "local";
+  const q = getQuota(activeMachine);
+  const weekly = q.buckets?.find((b) => b.window === "weekly");
+  const fiveH = q.buckets?.find((b) => b.window === "5h");
 
   // Left sidebar shows ONLY non-idle workers/sessions belonging to the active machine.
   const isBusy = (s) => {
@@ -246,7 +246,7 @@ export function renderWorkersSidebar(view, t) {
         .border_color(t.border)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .on_click(() => refreshQuota({ force: true }))
+        .on_click(() => refreshQuota({ force: true, machine: activeMachine }))
         .tooltip("Click to refresh Antigravity quota")
         .child(
           h_flex()
