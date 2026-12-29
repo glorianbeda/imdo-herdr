@@ -26,6 +26,27 @@ export function focusWorkerTerminal(worker) {
   }
 }
 
+export async function appendEvent(evt, snapshot) {
+  const curEvents = Array.isArray(snapshot?.state?.events) ? snapshot.state.events : [];
+  const entry = {
+    id: `EV${Date.now().toString(36).slice(-5).toUpperCase()}`,
+    at: new Date().toISOString(),
+    kind: evt.kind ?? "info",
+    worker: evt.worker ?? "system",
+    node: evt.node ?? null,
+    task: evt.task ?? null,
+    model: evt.model ?? null,
+    status: evt.status ?? "ok",
+    message: evt.message ?? "",
+    prompt: evt.prompt ? String(evt.prompt).slice(0, 600) : null,
+  };
+  const nextEvents = [entry, ...curEvents].slice(0, 120);
+  const nextState = { ...(snapshot?.state ?? {}), events: nextEvents };
+  if (snapshot) snapshot.state = nextState;
+  await writeImdoJson("state.json", nextState, snapshot.info);
+  return entry;
+}
+
 export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}) {
   const folder = snapshot?.info?.remote ? undefined : snapshot?.info?.dir;
   const tabName = `${worker.name} · ${worker.track || worker.role}`;
@@ -51,6 +72,24 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
     focus: true,
   });
   switchCenterView("terminal-view");
+
+  // Record core dispatch prompt in history logs
+  if (snapshot && prompt) {
+    await appendEvent(
+      {
+        kind: opts.logKind ?? (opts.scope === "discuss" ? "discuss" : opts.scope === "deploy" ? "deploy" : "task"),
+        worker: worker.name,
+        node: opts.node ?? null,
+        task: opts.taskId ?? null,
+        model: shortModelLabel(chosenModel),
+        status: "dispatched",
+        message: opts.summary ?? prompt.slice(0, 90),
+        prompt,
+      },
+      snapshot
+    );
+  }
+
   notify({
     title: `Dispatched to ${worker.name} (${shortModelLabel(chosenModel)})`,
     body: prompt ? prompt.slice(0, 80) : `Started ${worker.label || worker.role}`,
@@ -74,6 +113,16 @@ export async function recordConflict({ kind, target, workers, tasks, summary }, 
     created_at: new Date().toISOString(),
   };
   await writeImdoJson("conflicts.json", { version: 1, conflicts: [entry, ...existing] }, snapshot.info);
+  await appendEvent(
+    {
+      kind: "conflict",
+      worker: (workers ?? []).join(" vs "),
+      task: (tasks ?? []).join(", ") || target,
+      status: "blocked",
+      message: entry.summary,
+    },
+    snapshot
+  );
   notify({
     title: `Conflict ${id}: ${workers.join(" vs ")}`,
     body: entry.summary,
@@ -156,7 +205,13 @@ export async function sendTaskToWorker(worker, task, snapshot) {
       // fall through to spawn new session
     }
   }
-  await spawnWorkerSession(worker, prompt, snapshot, { scope: task.track });
+  await spawnWorkerSession(worker, prompt, snapshot, {
+    scope: task.track,
+    logKind: "task",
+    node: `track_${task.track.toLowerCase()}`,
+    taskId: task.id,
+    summary: `Assigned ${task.id}: ${task.title}`,
+  });
   return true;
 }
 
@@ -200,6 +255,17 @@ export async function addRawNote({ title, body, priority = "med" }, snapshot) {
     updated_at: now,
   };
   await writeImdoJson("notes.json", { version: 1, notes: [next, ...notes] }, snapshot.info);
+  await appendEvent(
+    {
+      kind: "note",
+      worker: "User",
+      task: id,
+      status: "raw",
+      message: `Saved note ${id}: ${next.title}`,
+      prompt: next.body,
+    },
+    snapshot
+  );
   notify({ title: `Note ${id} saved`, body: next.title, level: "success", timeout: 2200 });
   return next;
 }
@@ -255,7 +321,13 @@ export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
   );
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
   const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}. Simpan pertanyaan opsi jawaban A/B/C terstruktur ke .imdo/discussions.json agar user bisa memilih di Herdr Harness.`;
-  await spawnWorkerSession(analyst, prompt, snapshot, { scope: "discuss" });
+  await spawnWorkerSession(analyst, prompt, snapshot, {
+    scope: "discuss",
+    logKind: "discuss",
+    node: "discuss",
+    taskId: note.id,
+    summary: `Discuss ${note.id}: ${note.title}`,
+  });
 }
 
 export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWorkers) {
@@ -263,14 +335,26 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
   const summaryChoices = (disc.questions ?? []).map((q) => `${q.id}=${q.selected || "recommended"}`).join(", ");
   const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan user: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C.`;
   setShared(SELECTED_DISC_KEY, disc.id);
-  await spawnWorkerSession(analyst, prompt, snapshot, { scope: "discuss" });
+  await spawnWorkerSession(analyst, prompt, snapshot, {
+    scope: "discuss",
+    logKind: "discuss",
+    node: "planner",
+    taskId: disc.id,
+    summary: `Generate /improvements from ${disc.id}: ${disc.topic}`,
+  });
 }
 
 export async function triggerDeploy(mode, snapshot, mergedWorkers) {
   const deployer = pickIdleWorker(mergedWorkers, (w) => w.role === "deployer", { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] });
   const cmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
   const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, tulis CHANGELOG.md dengan bahasa umum non-teknis (fokus apa yang ditambah/diperbaiki/ditingkatkan, DILARANG mencantumkan path/nama file, fungsi, atau ID task), bersihkan docs/improvements/ (JANGAN hapus .imdo/notes.json aktif), sinkronkan versi ke .imdo/state.json.`;
-  await spawnWorkerSession(deployer, prompt, snapshot, { scope: "deploy" });
+  await spawnWorkerSession(deployer, prompt, snapshot, {
+    scope: "deploy",
+    logKind: "deploy",
+    node: "deployer",
+    taskId: mode.toUpperCase(),
+    summary: `Deployer ran ${cmd}`,
+  });
 }
 
 export async function addWorker(workerSpec, snapshot) {

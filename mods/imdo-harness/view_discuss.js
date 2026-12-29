@@ -31,10 +31,24 @@ export function renderDiscussView(view, t) {
         .child(
           h_flex()
             .items_center()
+            .justify_between()
             .gap(7)
-            .child(icon("notes", 15, t.accent))
-            .child(div().text_size(13).font_bold().text_color(t.foreground).child("RAW NOTES INBOX"))
-            .child(neoBadge(String(notes.length), t.accent, "#0b0c12", { h: 17, px: 5, size: 9 }))
+            .child(
+              h_flex()
+                .items_center()
+                .gap(7)
+                .child(icon("notes", 15, t.accent))
+                .child(div().text_size(13).font_bold().text_color(t.foreground).child("RAW NOTES INBOX"))
+                .child(neoBadge(String(notes.length), t.accent, "#0b0c12", { h: 17, px: 5, size: 9 }))
+            )
+            .child(
+              neoBadge(
+                snapshot?.info?.remote ? "SYNCED REMOTE" : "SAVED .imdo",
+                t.done,
+                "#0b0c12",
+                { h: 16, px: 5, size: 7.5 }
+              )
+            )
         )
         // Quick Add Composer
         .child(

@@ -10,6 +10,7 @@ import { renderDashboard } from "./view_dashboard.js";
 import { renderKanbanView } from "./view_kanban.js";
 import { renderDiscussView } from "./view_discuss.js";
 import { renderFlowView } from "./view_flow.js";
+import { renderLogsView } from "./view_logs.js";
 import { renderDialog } from "./view_dialogs.js";
 
 export default class ImdoHarness extends View {
@@ -19,6 +20,8 @@ export default class ImdoHarness extends View {
     this.lastDir = "";
     this.notePriority = "med";
     this.dlgTrack = "A";
+    this.logKindFilter = "all";
+    this.logWorkerFilter = "all";
     this.seenConflicts = new Set();
     this.snapshot = {
       info: resolveProjectDir(),
@@ -127,6 +130,8 @@ export default class ImdoHarness extends View {
         return renderDiscussView(this, t);
       case "flow":
         return renderFlowView(this, t);
+      case "logs":
+        return renderLogsView(this, t);
       case "dialog":
       default:
         return renderDialog(this, t);

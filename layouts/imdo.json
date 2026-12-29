@@ -101,6 +101,14 @@
               "radius": 14,
               "border": { "width": 2, "color": "border" },
               "content": { "mod": "imdo-harness", "props": { "role": "flow" } }
+            },
+            {
+              "id": "logs-view",
+              "type": "block",
+              "background": "chrome",
+              "radius": 14,
+              "border": { "width": 2, "color": "border" },
+              "content": { "mod": "imdo-harness", "props": { "role": "logs" } }
             }
           ]
         }

@@ -1,4 +1,4 @@
-import { readTextFile, writeTextFile, exec, spaces, focused, agents, panes, terminals, appHome, home, shared, setShared, checking } from "herdr";
+import { readTextFile, writeTextFile, exec, notify, spaces, focused, agents, panes, terminals, appHome, home, shared, setShared, checking } from "herdr";
 
 export const REV_KEY = "imdo.rev";
 export const SELECTED_NODE_KEY = "imdo.selectedNode";
@@ -127,21 +127,69 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
   await ensureDir(base);
   const path = `${base}/${fileName}`;
   const text = JSON.stringify(data, null, 2) + "\n";
+  let ok = false;
   try {
     const prev = await readTextFile(path);
     await writeTextFile(path, text, prev ?? null);
-    bumpRev();
-    return true;
+    ok = true;
   } catch {
     try {
       const prev = await readTextFile(path);
       await writeTextFile(path, text, prev ?? null);
-      bumpRev();
-      return true;
-    } catch {
+      ok = true;
+    } catch (e) {
+      notify({
+        title: `Failed to save ${fileName}`,
+        body: String(e?.message ?? e).slice(0, 120),
+        level: "error",
+        timeout: 4500,
+      });
       return false;
     }
   }
+
+  // Mirror state to remote project folder via stdin pipe so remote agents read the exact same .imdo/ files!
+  if (info?.remote && info?.machine && info?.remoteFolder) {
+    try {
+      const remoteDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo`;
+      await exec(
+        "bash",
+        [
+          "-c",
+          `hc exec --on "$1" "mkdir -p '$2' && cat > '$2/$3'" < "$4"`,
+          "_",
+          info.machine,
+          remoteDir,
+          fileName,
+          path,
+        ],
+        { timeout: 10000 }
+      );
+    } catch {
+      // local copy is already safely persisted
+    }
+  }
+
+  if (ok) bumpRev();
+  return ok;
+}
+
+/** Pulls remote JSON if newer/present so discussions/logs written by remote agents show up in Herdr. */
+async function readJsonWithRemote(info, fileName, fallback) {
+  const localPath = `${imdoBase(info)}/${fileName}`;
+  if (info?.remote && info?.machine && info?.remoteFolder && !checking()) {
+    try {
+      const remotePath = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/${fileName}`;
+      const rawRemote = await readTextFile(remotePath, { on: info.machine });
+      if (rawRemote) {
+        const parsed = JSON.parse(rawRemote);
+        return { data: parsed, raw: rawRemote, fromRemote: true };
+      }
+    } catch {
+      // fall back to local cache
+    }
+  }
+  return readJsonSafe(localPath, fallback);
 }
 
 function parseTaskStatus(text) {
@@ -290,12 +338,12 @@ export async function loadSnapshot() {
   const info = resolveProjectDir();
   const base = imdoBase(info);
   const [notesRes, discRes, workersRes, claimsRes, conflictsRes, stateRes, scanned] = await Promise.all([
-    readJsonSafe(`${base}/notes.json`, defaultNotes()),
-    readJsonSafe(`${base}/discussions.json`, defaultDiscussions()),
-    readJsonSafe(`${base}/workers.json`, { version: 1, workers: defaultWorkers() }),
-    readJsonSafe(`${base}/claims.json`, { version: 1, claims: [] }),
-    readJsonSafe(`${base}/conflicts.json`, { version: 1, conflicts: [] }),
-    readJsonSafe(`${base}/state.json`, defaultState()),
+    readJsonWithRemote(info, "notes.json", defaultNotes()),
+    readJsonWithRemote(info, "discussions.json", defaultDiscussions()),
+    readJsonWithRemote(info, "workers.json", { version: 1, workers: defaultWorkers() }),
+    readJsonWithRemote(info, "claims.json", { version: 1, claims: [] }),
+    readJsonWithRemote(info, "conflicts.json", { version: 1, conflicts: [] }),
+    readJsonWithRemote(info, "state.json", defaultState()),
     scanTasks(info),
   ]);
 

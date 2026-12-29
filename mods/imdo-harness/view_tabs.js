@@ -74,6 +74,7 @@ export function renderTabsBar(view, t) {
         .child(navPill("nav-kanban", "KANBAN", "kanban", "kanban-view", activeView, t, pendingTasks))
         .child(navPill("nav-discuss", "NOTES", "notes", "discuss-view", activeView, t, pendingNotes + awaitingDiscs))
         .child(navPill("nav-flow", "FLOW", "flow", "flow-view", activeView, t))
+        .child(navPill("nav-logs", "LOGS", "gauge", "logs-view", activeView, t))
     )
     // Active terminal session tabs strip
     .child(
