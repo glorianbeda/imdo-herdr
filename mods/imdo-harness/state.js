@@ -261,17 +261,27 @@ export async function loadSnapshot() {
   };
 }
 
+function machineOfAddress(addr) {
+  if (!addr || typeof addr !== "string") return null;
+  const idx = addr.indexOf("/");
+  return idx > 0 ? addr.slice(0, idx) : null;
+}
+
 /** Merges configured workers with live Herdr agent/terminal sessions. */
 export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
   const liveAgents = agents();
   const liveTerminals = terminals();
   const livePanes = panes();
+  const activeSpace = spaces().find((s) => s.active) ?? null;
+  const activeMachine = activeSpace?.machine ?? null;
   const matchedTerminals = new Set();
 
   const merged = configuredWorkers.map((w) => {
     const nameLower = (w.name ?? "").toLowerCase();
-    // Match by explicit terminal, herdr.worker label, tab_name, or pane_name.
+    // Match strictly against live agents on the currently active machine.
     const matchedAgent = liveAgents.find((a) => {
+      const am = machineOfAddress(a.address);
+      if (am !== activeMachine) return false;
       if (w.terminal && a.address === w.terminal) return true;
       const tabL = (a.tab_name ?? "").toLowerCase();
       const paneL = (a.pane_name ?? "").toLowerCase();
@@ -281,6 +291,8 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
     });
     const matchedTerm = !matchedAgent
       ? liveTerminals.find((tr) => {
+          const tm = machineOfAddress(tr.address);
+          if (tm !== activeMachine) return false;
           const lbl = tr.labels?.["herdr.worker"] ?? "";
           return (w.terminal && tr.address === w.terminal) || (lbl && lbl.toLowerCase() === nameLower);
         })
@@ -312,6 +324,8 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
     } else if (assignedTask) {
       status = assignedTask.status === "in_progress" ? "working" : status;
       liveTitle = `${assignedTask.id} · ${assignedTask.title}`;
+    } else {
+      terminal = null;
     }
 
     return {
@@ -319,6 +333,7 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       status,
       terminal,
       pane,
+      machine: activeMachine,
       liveTitle,
       app: matchedAgent?.program?.name ?? matchedAgent?.app ?? "agy",
       focused: Boolean(matchedAgent?.focused),
@@ -327,9 +342,10 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
     };
   });
 
-  // Also surface active live Herdr agent sessions not yet bound to a named worker!
+  // Also surface active live Herdr agent sessions (tagged with their own machine).
   for (const a of liveAgents) {
     if (matchedTerminals.has(a.address)) continue;
+    const am = machineOfAddress(a.address);
     const tabIsNum = /^\d+$/.test(String(a.tab_name ?? "").trim());
     const displayName = a.pane_name || (!tabIsNum && a.tab_name ? a.tab_name : (a.program?.name || a.app || a.address));
     const displaySub = `${a.space_name || "workspace"} · ${a.address}`;
@@ -342,6 +358,7 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       status: a.status ?? "idle",
       terminal: a.address,
       pane: a.pane,
+      machine: am,
       liveTitle: a.title || a.program?.name || "Active agent session",
       app: a.program?.name ?? a.app ?? "agent",
       color: "#60a5fa",

@@ -108,11 +108,21 @@ export function renderWorkersSidebar(view, t) {
   const q = getQuota();
   const weekly = q.buckets?.find((b) => b.window === "weekly");
   const fiveH = q.buckets?.find((b) => b.window === "5h");
-  const activeCount = merged.filter((w) => w.status === "working" || w.status === "in_progress").length;
-  const blockedCount = merged.filter((w) => w.status === "blocked").length;
   const activeSpace = spaces().find((s) => s.active) ?? null;
   const activeMachine = activeSpace?.machine ?? null;
   const machLabel = activeMachine ? activeMachine : "local";
+
+  // Left sidebar shows ONLY non-idle workers/sessions belonging to the active machine.
+  const isBusy = (s) => {
+    const v = String(s ?? "idle").toLowerCase();
+    return v !== "idle" && v !== "";
+  };
+  const machineWorkers = merged.filter((w) => (w.machine ?? null) === activeMachine);
+  const visibleWorkers = machineWorkers.filter((w) => isBusy(w.status));
+  const idleHidden = machineWorkers.length - visibleWorkers.length;
+
+  const activeCount = visibleWorkers.filter((w) => w.status === "working" || w.status === "in_progress").length;
+  const blockedCount = visibleWorkers.filter((w) => w.status === "blocked").length;
   const projName = snapshot?.info?.projectName ?? activeSpace?.name ?? "workspace";
   const dirTip = snapshot?.info?.isCustom
     ? `Custom dir: ${snapshot.info.dir}`
@@ -288,16 +298,17 @@ export function renderWorkersSidebar(view, t) {
             .items_center()
             .gap(6)
             .child(icon("workers", 13, t.muted))
-            .child(div().text_size(10.5).font_bold().text_color(t.muted).child(`WORKERS (${merged.length})`))
+            .child(div().text_size(10.5).font_bold().text_color(t.muted).child(`ACTIVE (${visibleWorkers.length})`))
         )
         .child(
           h_flex()
             .gap(4)
             .when(activeCount > 0, (el) => el.child(neoBadge(`${activeCount} RUN`, t.working, "#0b0c12", { h: 16, size: 8.5, px: 5 })))
             .when(blockedCount > 0, (el) => el.child(neoBadge(`${blockedCount} WAIT`, t.blocked, "#0b0c12", { h: 16, size: 8.5, px: 5 })))
+            .when(idleHidden > 0, (el) => el.child(neoBadge(`${idleHidden} IDLE`, t.raised, t.dim, { border: t.border, h: 16, size: 8, px: 5 })))
         )
     )
-    // Scrollable Worker Session Cards (replaces Herdr spaces list)
+    // Scrollable Active Worker Session Cards (idle & other-machine cards hidden)
     .child(
       v_flex()
         .id("workers-scroll")
@@ -306,7 +317,25 @@ export function renderWorkersSidebar(view, t) {
         .gap(8)
         .overflow_y_scrollbar()
         .pr(2)
-        .children(merged.map((w) => renderWorkerCard(w, t, snapshot)))
+        .when(visibleWorkers.length === 0, (el) =>
+          el.child(
+            neoCard(t, { pad: 14, gap: 7, borderColor: t.border })
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(6)
+                  .child(div().size(8).rounded_full().bg(t.idle))
+                  .child(div().text_size(11.5).font_bold().text_color(t.foreground).child(`No active workers on ${machLabel}`))
+              )
+              .child(
+                div()
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .child(idleHidden > 0 ? `${idleHidden} idle workers ready in Dashboard. Dispatch a task or start /discuss to wake them up.` : "Switch machine or start a session to see live cards here.")
+              )
+          )
+        )
+        .children(visibleWorkers.map((w) => renderWorkerCard(w, t, snapshot)))
     )
     // Bottom Actions Bar
     .child(

@@ -7,7 +7,8 @@ import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, f
 
 export function renderDashboard(view, t) {
   const snapshot = view.snapshot;
-  const merged = view.mergedWorkers;
+  const activeMachine = snapshot?.info?.machine ?? null;
+  const merged = view.mergedWorkers.filter((w) => (w.machine ?? null) === activeMachine);
   const tasks = snapshot?.tasks ?? [];
   const pendingTasks = tasks.filter((tk) => tk.status !== "completed");
   const completedTasks = tasks.filter((tk) => tk.status === "completed");
