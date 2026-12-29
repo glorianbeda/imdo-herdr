@@ -148,7 +148,7 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
     }
   }
 
-  // Mirror state to remote project folder via stdin pipe so remote agents read the exact same .imdo/ files!
+  // Mirror state to remote project folder via base64 so remote files are never truncated to 0 bytes!
   if (info?.remote && info?.machine && info?.remoteFolder) {
     try {
       const remoteDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo`;
@@ -156,14 +156,14 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
         "bash",
         [
           "-c",
-          `hc exec --on "$1" "mkdir -p '$2' && cat > '$2/$3'" < "$4"`,
+          `B64=$(base64 -w0 < "$4"); hc exec --on "$1" "mkdir -p '$2' && printf '%s' '$B64' | base64 -d > '$2/$3'"`,
           "_",
           info.machine,
           remoteDir,
           fileName,
           path,
         ],
-        { timeout: 10000 }
+        { timeout: 12000 }
       );
     } catch {
       // local copy is already safely persisted
@@ -174,16 +174,15 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
   return ok;
 }
 
-/** Pulls remote JSON if present AND mirrors it to local disk cache so data survives when the server shuts down. */
+/** Pulls remote JSON if non-empty & valid AND mirrors it to local disk cache for offline resilience. */
 async function readJsonWithRemote(info, fileName, fallback) {
   const localPath = `${imdoBase(info)}/${fileName}`;
   if (info?.remote && info?.machine && info?.remoteFolder && !checking()) {
     try {
       const remotePath = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/${fileName}`;
       const rawRemote = await readTextFile(remotePath, { on: info.machine });
-      if (rawRemote) {
+      if (rawRemote && rawRemote.trim().length > 2) {
         const parsed = JSON.parse(rawRemote);
-        // Keep local cache updated for offline / server-down resilience.
         try {
           const prevLocal = await readTextFile(localPath);
           if (prevLocal !== rawRemote) {
@@ -196,10 +195,74 @@ async function readJsonWithRemote(info, fileName, fallback) {
         return { data: parsed, raw: rawRemote, fromRemote: true };
       }
     } catch {
-      // remote offline/unreachable — fall back to local disk cache
+      // remote offline/empty/unreachable — fall back to local disk cache
     }
   }
   return readJsonSafe(localPath, fallback);
+}
+
+/** Normalizes discussions.json regardless of whether an agent wrote `discussions` or `items`, `prompt` or `question`, etc. */
+export function normalizeDiscussions(data) {
+  const rawList = Array.isArray(data?.discussions)
+    ? data.discussions
+    : Array.isArray(data?.items)
+      ? data.items
+      : Array.isArray(data)
+        ? data
+        : [];
+  return rawList
+    .filter((d) => d && typeof d === "object")
+    .map((d, idx) => {
+      const rawStatus = String(d.status ?? "awaiting_user").toLowerCase();
+      const questions = Array.isArray(d.questions)
+        ? d.questions.map((q, qi) => {
+            const recKey = typeof q.recommended === "string" ? q.recommended.toUpperCase() : null;
+            const opts = Array.isArray(q.options)
+              ? q.options.map((o, oi) => {
+                  const key = String(o.key ?? String.fromCharCode(65 + oi)).toUpperCase();
+                  const rawLabel = String(o.label ?? o.title ?? `Option ${key}`);
+                  const isRec = Boolean(o.recommended) || (recKey !== null && key === recKey) || /\(recommended\)/i.test(rawLabel);
+                  return {
+                    key,
+                    label: rawLabel.replace(/\s*\(recommended\)\s*/gi, "").trim(),
+                    description: String(o.description ?? o.detail ?? ""),
+                    pros: String(o.pros ?? ""),
+                    cons: String(o.cons ?? ""),
+                    recommended: isRec,
+                  };
+                })
+              : [];
+            return {
+              id: String(q.id ?? `Q${qi + 1}`),
+              category: q.category ?? "",
+              title: String(q.title ?? ""),
+              prompt: String(q.prompt ?? q.question ?? q.title ?? `Question ${qi + 1}`),
+              context: String(q.context ?? ""),
+              options: opts,
+              selected: q.selected ?? q.chosen ?? null,
+              custom_note: String(q.custom_note ?? ""),
+            };
+          })
+        : [];
+
+      const allChosen = questions.length > 0 && questions.every((q) => Boolean(q.selected));
+      let status = "awaiting_user";
+      if (rawStatus === "planned") status = "planned";
+      else if (rawStatus === "decided" || allChosen) status = "decided";
+      else status = "awaiting_user";
+
+      return {
+        id: String(d.id ?? `D${String(idx + 1).padStart(2, "0")}`),
+        note_id: d.note_id ?? (/^N\d+$/i.test(String(d.id ?? "")) ? String(d.id) : null),
+        topic: String(d.topic ?? d.title ?? d.id ?? "Discussion"),
+        slug: String(d.slug ?? ""),
+        status,
+        summary: String(d.summary ?? d.raw_note ?? ""),
+        questions,
+        created_at: d.created_at ?? null,
+        updated_at: d.updated_at ?? null,
+      };
+    });
 }
 
 function parseTaskStatus(text) {
@@ -358,7 +421,7 @@ export async function loadSnapshot() {
   ]);
 
   const notes = Array.isArray(notesRes.data?.notes) ? notesRes.data.notes : [];
-  const discussions = Array.isArray(discRes.data?.discussions) ? discRes.data.discussions : [];
+  const discussions = normalizeDiscussions(discRes.data);
   const rawWorkers = Array.isArray(workersRes.data?.workers) && workersRes.data.workers.length > 0
     ? workersRes.data.workers
     : defaultWorkers();

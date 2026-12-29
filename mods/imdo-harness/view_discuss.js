@@ -4,7 +4,7 @@ import { shared, setShared, openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { SELECTED_DISC_KEY } from "./state.js";
 import { getModelConfig, shortModelLabel } from "./quota.js";
-import { addRawNote, deleteNote, resetNoteToRaw, selectDiscussionOption, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
+import { addRawNote, deleteNote, resetNoteToRaw, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
 
 export function renderDiscussView(view, t) {
   const snapshot = view.snapshot;
@@ -150,7 +150,9 @@ export function renderDiscussView(view, t) {
             .children(
               notes.map((n) => {
                 const sm = statusMeta(n.status, t);
-                return neoCard(t, { pad: 9, gap: 5, radius: 10 })
+                const linkedDisc = discs.find((d) => d.id === n.discussion_id || d.note_id === n.id || d.id === n.id);
+                const discId = linkedDisc?.id ?? n.discussion_id ?? null;
+                return neoCard(t, { pad: 9, gap: 5, radius: 10, borderColor: linkedDisc?.status === "awaiting_user" ? t.blocked : t.border })
                   .child(
                     h_flex()
                       .items_center()
@@ -160,7 +162,7 @@ export function renderDiscussView(view, t) {
                           .gap(5)
                           .items_center()
                           .child(neoBadge(n.id, t.raised, t.foreground, { border: t.border, h: 16, px: 5, size: 8.5 }))
-                          .child(neoBadge(sm.label, sm.color, sm.ink, { h: 16, px: 5, size: 8 }))
+                          .child(neoBadge(linkedDisc?.status === "awaiting_user" ? "CHOOSE" : sm.label, linkedDisc?.status === "awaiting_user" ? t.blocked : sm.color, sm.ink, { h: 16, px: 5, size: 8 }))
                       )
                       .child(
                         div()
@@ -178,7 +180,7 @@ export function renderDiscussView(view, t) {
                       .justify_end()
                       .gap(5)
                       .pt(2)
-                      .when(n.status === "raw", (el) =>
+                      .when(n.status === "raw" && !discId, (el) =>
                         el.child(
                           neoButton(`ndisc-${n.id}`, "SEND TO /DISCUSS", t, {
                             solid: true,
@@ -190,7 +192,7 @@ export function renderDiscussView(view, t) {
                           })
                         )
                       )
-                      .when(n.status === "discussing" && !n.discussion_id, (el) =>
+                      .when(n.status === "discussing" && !discId, (el) =>
                         el
                           .child(
                             neoButton(`nreset-${n.id}`, "RESET", t, {
@@ -215,7 +217,7 @@ export function renderDiscussView(view, t) {
                             })
                           )
                       )
-                      .when(Boolean(n.discussion_id), (el) =>
+                      .when(Boolean(discId), (el) =>
                         el
                           .child(
                             neoButton(`nretry2-${n.id}`, "RETRY", t, {
@@ -229,10 +231,13 @@ export function renderDiscussView(view, t) {
                             })
                           )
                           .child(
-                            neoButton(`nview-${n.id}`, `OPEN ${n.discussion_id}`, t, {
+                            neoButton(`nview-${n.id}`, `PICK OPTIONS (${discId})`, t, {
+                              solid: linkedDisc?.status === "awaiting_user",
+                              bg: linkedDisc?.status === "awaiting_user" ? t.blocked : t.raised,
+                              fg: linkedDisc?.status === "awaiting_user" ? "#0b0c12" : t.foreground,
                               h: 22,
-                              size: 9,
-                              onClick: () => setShared(SELECTED_DISC_KEY, n.discussion_id),
+                              size: 8.5,
+                              onClick: () => setShared(SELECTED_DISC_KEY, discId),
                             })
                           )
                       )
@@ -338,7 +343,17 @@ export function renderDiscussView(view, t) {
                     .child(
                       h_flex()
                         .justify_end()
+                        .gap(6)
                         .pt(4)
+                        .when(!ready, (r) =>
+                          r.child(
+                            neoButton("disc-pick-all-rec", "PICK ALL RECOMMENDED", t, {
+                              h: 30,
+                              size: 9.5,
+                              onClick: () => pickAllRecommended(d.id, snapshot),
+                            })
+                          )
+                        )
                         .child(
                           neoButton("disc-gen-imp", ready ? "GENERATE /IMPROVEMENTS" : "USE RECOMMENDED & PLAN", t, {
                             solid: true,
@@ -354,13 +369,34 @@ export function renderDiscussView(view, t) {
                 )
                 .children(
                   qs.map((q) =>
-                    neoCard(t, { pad: 11, gap: 8 })
+                    neoCard(t, { pad: 11, gap: 8, borderColor: q.selected ? t.done : t.border })
                       .child(
-                        h_flex()
-                          .items_center()
-                          .gap(6)
-                          .child(neoBadge(q.id, t.raised, t.accent, { border: t.accent, h: 17, px: 5, size: 9 }))
-                          .child(div().text_size(12).font_bold().text_color(t.foreground).child(q.prompt))
+                        v_flex()
+                          .gap(3)
+                          .child(
+                            h_flex()
+                              .items_center()
+                              .gap(6)
+                              .child(neoBadge(q.id, q.selected ? t.done : t.raised, q.selected ? "#0b0c12" : t.accent, { border: q.selected ? "#05060a" : t.accent, h: 17, px: 5, size: 9 }))
+                              .when(Boolean(q.title), (r) => r.child(div().text_size(12).font_bold().text_color(t.foreground).child(q.title)))
+                          )
+                          .when(Boolean(q.prompt && q.prompt !== q.title), (r) =>
+                            r.child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(q.prompt))
+                          )
+                          .when(Boolean(q.context), (r) =>
+                            r.child(
+                              div()
+                                .px(8)
+                                .py(5)
+                                .rounded(7)
+                                .bg(t.canvas)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(10)
+                                .text_color(t.muted)
+                                .child(q.context)
+                            )
+                          )
                       )
                       .child(
                         v_flex()

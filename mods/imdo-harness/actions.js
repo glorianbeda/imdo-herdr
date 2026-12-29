@@ -297,15 +297,53 @@ export async function selectDiscussionOption(discId, questionId, optionKey, snap
       updated_at: new Date().toISOString(),
     };
   });
+  snapshot.discussions = discussions;
   await writeImdoJson("discussions.json", { version: 1, discussions }, snapshot.info);
 
   const updatedDisc = discussions.find((d) => d.id === discId);
-  if (updatedDisc?.status === "decided" && updatedDisc.note_id) {
+  if (updatedDisc?.status === "decided") {
+    const targetNoteId = updatedDisc.note_id || updatedDisc.id;
     const notes = (snapshot.notes ?? []).map((n) =>
-      n.id === updatedDisc.note_id ? { ...n, status: "decided", updated_at: new Date().toISOString() } : n
+      n.id === targetNoteId ? { ...n, status: "decided", discussion_id: updatedDisc.id, updated_at: new Date().toISOString() } : n
     );
+    snapshot.notes = notes;
     await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+    await appendEvent(
+      {
+        kind: "discuss",
+        worker: "You",
+        node: "options",
+        task: discId,
+        status: "completed",
+        message: `Locked all choices for ${discId}: ${updatedDisc.topic}`,
+        prompt: (updatedDisc.questions ?? []).map((q) => `${q.id}=${q.selected}`).join(", "),
+      },
+      snapshot
+    );
     notify({ title: `${discId} decided!`, body: "Semua opsi dipilih — siap /improvements.", level: "success", timeout: 2600 });
+  }
+}
+
+export async function pickAllRecommended(discId, snapshot) {
+  const discussions = (snapshot.discussions ?? []).map((d) => {
+    if (d.id !== discId) return d;
+    const questions = (d.questions ?? []).map((q) => {
+      const rec = (q.options ?? []).find((o) => o.recommended) ?? (q.options ?? [])[0];
+      return rec ? { ...q, selected: rec.key } : q;
+    });
+    return { ...d, questions, status: "decided", updated_at: new Date().toISOString() };
+  });
+  snapshot.discussions = discussions;
+  await writeImdoJson("discussions.json", { version: 1, discussions }, snapshot.info);
+  const updatedDisc = discussions.find((d) => d.id === discId);
+  if (updatedDisc) {
+    const targetNoteId = updatedDisc.note_id || updatedDisc.id;
+    const notes = (snapshot.notes ?? []).map((n) =>
+      n.id === targetNoteId ? { ...n, status: "decided", discussion_id: updatedDisc.id, updated_at: new Date().toISOString() } : n
+    );
+    snapshot.notes = notes;
+    await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+    notify({ title: `Applied recommended for ${discId}`, body: "Siap klik GENERATE /IMPROVEMENTS.", level: "success", timeout: 2600 });
   }
 }
 
