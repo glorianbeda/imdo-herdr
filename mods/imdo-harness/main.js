@@ -1,6 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
-import { props, theme, shared, window, checking, notify } from "herdr";
+import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
+import { addRawNote } from "./actions.js";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -36,13 +37,30 @@ export default class ImdoHarness extends View {
     };
     this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, []);
 
-    if (this.role === "discuss" || this.role === "dialog") {
-      this.noteTitleInput = InputState.new({ placeholder: "Short title (e.g. Fix export timeout)..." });
-      this.noteBodyInput = TextareaState.new({ placeholder: "Write your raw note or improvement idea...", rows: 3 });
+    if (this.role === "dialog") {
+      this.noteTitleInput = InputState.new({ placeholder: "Contoh: Animasi shuffle kartu lebih halus..." });
+      this.noteBodyInput = TextareaState.new({ placeholder: "Tulis catatan mentah atau ide perbaikan selengkapnya...\n(Shift+Enter untuk baris baru, Enter untuk langsung simpan)", rows: 12 });
       this.dlgName = InputState.new({ placeholder: "e.g. Kira" });
       this.dlgRole = InputState.new({ placeholder: "e.g. Frontend Architect" });
       this.dlgDirInput = InputState.new({ placeholder: "/home/gbeda/Development/my-project" });
       this.dlgModelScope = props()?.scope ?? "default";
+      if ((props()?.kind ?? "add_note") === "add_note") {
+        this.noteTitleInput.on("submit", (_e, cx) => {
+          this.noteBodyInput.focus();
+          cx.notify();
+        });
+        this.noteBodyInput.on("submit", (_e, cx) => {
+          const title = this.noteTitleInput.value();
+          const body = this.noteBodyInput.value().replace(/\n+$/, "");
+          if (!title.trim() && !body.trim()) return;
+          cx.spawn(async () => {
+            await addRawNote({ title, body, priority: this.notePriority }, this.snapshot);
+            const ov = props()?.overlay;
+            if (ov) closeOverlay(ov);
+          });
+        });
+        this.noteTitleInput.focus();
+      }
     }
 
     if (checking()) return;

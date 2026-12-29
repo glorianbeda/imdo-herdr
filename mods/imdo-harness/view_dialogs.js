@@ -534,53 +534,134 @@ export function renderDialog(view, t) {
       );
   }
 
+  let saving = false;
+  const submitNote = (cx) => {
+    if (saving) return;
+    const title = view.noteTitleInput.value();
+    const body = view.noteBodyInput.value().replace(/\n+$/, "");
+    if (!title.trim() && !body.trim()) return;
+    saving = true;
+    cx.spawn(async () => {
+      await addRawNote({ title, body, priority: view.notePriority }, view.snapshot);
+      close();
+    });
+  };
+
   return v_flex()
+    .id("dlg-note-root")
     .size_full()
+    .min_h(0)
     .bg(t.surface)
-    .p(16)
-    .gap(11)
+    .p(20)
+    .gap(14)
+    .on_key_down((e, cx) => {
+      const k = String(e.key ?? "").toLowerCase();
+      if (k === "enter" && !e.modifiers?.shift && !e.modifiers?.control && !e.modifiers?.alt && !e.modifiers?.platform) {
+        cx.stop_propagation();
+        submitNote(cx);
+      }
+    })
     .child(
       h_flex()
+        .flex_none()
         .items_center()
         .justify_between()
-        .child(div().text_size(14).font_bold().text_color(t.foreground).child("NEW RAW NOTE"))
-        .child(neoBadge("/notes", t.accent, "#0b0c12"))
-    )
-    .child(
-      v_flex()
-        .gap(4)
-        .child(div().text_size(10).font_bold().text_color(t.muted).child("TITLE"))
-        .child(div().rounded(9).bg(t.canvas).border_2().border_color(t.input).px(9).py(6).text_size(12).text_color(t.foreground).child(Input.new(view.noteTitleInput)))
-    )
-    .child(
-      v_flex()
-        .gap(4)
-        .child(div().text_size(10).font_bold().text_color(t.muted).child("RAW NOTE / IMPROVEMENT DETAIL"))
-        .child(div().rounded(9).bg(t.canvas).border_2().border_color(t.input).px(9).py(6).h(90).text_size(11.5).text_color(t.foreground).child(Textarea.new(view.noteBodyInput)))
-    )
-    .child(
-      h_flex()
-        .justify_between()
-        .items_center()
-        .pt(2)
+        .gap(10)
         .child(
           h_flex()
-            .gap(5)
+            .items_center()
+            .gap(8)
+            .child(icon("notes", 18, t.accent))
+            .child(div().text_size(16).font_bold().text_color(t.foreground).child("TAMBAH RAW NOTE"))
+            .child(neoBadge("/notes", t.accent, "#0b0c12", { h: 20, px: 7, size: 9.5 }))
+        )
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(neoBadge("ENTER: SIMPAN", t.done, "#0b0c12", { h: 20, px: 7, size: 8.5 }))
+            .child(neoBadge("SHIFT+ENTER: BARIS BARU", t.raised, t.muted, { border: t.border, h: 20, px: 7, size: 8.5 }))
+            .child(
+              neoButton("dlg-x-n", "", t, {
+                icon: "x",
+                h: 28,
+                px: 8,
+                tooltip: "Tutup (Esc)",
+                onClick: close,
+              })
+            )
+        )
+    )
+    .child(
+      v_flex()
+        .flex_none()
+        .gap(6)
+        .child(div().text_size(11).font_bold().text_color(t.muted).child("JUDUL SINGKAT"))
+        .child(
+          div()
+            .rounded(11)
+            .bg(t.canvas)
+            .border_t_2()
+            .border_l_2()
+            .border_r(3)
+            .border_b(4)
+            .border_color(t.input)
+            .px(12)
+            .py(9)
+            .text_size(14)
+            .text_color(t.foreground)
+            .child(Input.new(view.noteTitleInput))
+        )
+    )
+    .child(
+      v_flex()
+        .flex_1()
+        .min_h(0)
+        .gap(6)
+        .child(div().text_size(11).font_bold().text_color(t.muted).child("CATATAN MENTAH / DETAIL PERBAIKAN"))
+        .child(
+          div()
+            .flex_1()
+            .min_h(160)
+            .rounded(12)
+            .bg(t.canvas)
+            .border_t_2()
+            .border_l_2()
+            .border_r(3)
+            .border_b(4)
+            .border_color(t.accent)
+            .p(12)
+            .text_size(13.5)
+            .text_color(t.foreground)
+            .child(Textarea.new(view.noteBodyInput).size_full())
+        )
+    )
+    .child(
+      h_flex()
+        .flex_none()
+        .justify_between()
+        .items_center()
+        .pt(4)
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(div().text_size(10.5).font_bold().text_color(t.dim).child("PRIORITAS:"))
             .children(
               ["low", "med", "high"].map((pr) => {
                 const active = view.notePriority === pr;
                 const col = pr === "high" ? t.unknown : pr === "med" ? t.blocked : t.done;
                 return div()
                   .id(`dlg-pr-${pr}`)
-                  .px(8)
-                  .h(24)
-                  .rounded(7)
+                  .px(12)
+                  .h(30)
+                  .rounded(8)
                   .flex()
                   .items_center()
                   .bg(active ? col : t.raised)
-                  .border_1()
+                  .border_2()
                   .border_color(active ? "#05060a" : t.border)
-                  .text_size(9.5)
+                  .text_size(10.5)
                   .font_bold()
                   .text_color(active ? "#0b0c12" : t.muted)
                   .cursor_pointer()
@@ -594,23 +675,18 @@ export function renderDialog(view, t) {
         )
         .child(
           h_flex()
-            .gap(8)
-            .child(neoButton("dlg-cancel-n", "CANCEL", t, { h: 30, onClick: close }))
+            .gap(10)
+            .child(neoButton("dlg-cancel-n", "BATAL", t, { h: 36, px: 16, size: 11.5, onClick: close }))
             .child(
-              neoButton("dlg-save-n", "SAVE NOTE", t, {
+              neoButton("dlg-save-n", "SIMPAN NOTE", t, {
                 solid: true,
                 bg: t.solid,
                 fg: t.solid_foreground,
-                h: 30,
-                onClick: (_e, cx) => {
-                  const title = view.noteTitleInput.value();
-                  const body = view.noteBodyInput.value();
-                  if (!title.trim() && !body.trim()) return;
-                  cx.spawn(async () => {
-                    await addRawNote({ title, body, priority: view.notePriority }, view.snapshot);
-                    close();
-                  });
-                },
+                icon: "check",
+                h: 36,
+                px: 18,
+                size: 11.5,
+                onClick: (_e, cx) => submitNote(cx),
               })
             )
         )

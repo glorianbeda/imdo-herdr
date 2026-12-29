@@ -471,7 +471,7 @@ export function renderDashboard(view, t) {
                     h: 22,
                     px: 7,
                     size: 9.5,
-                    onClick: () => openOverlay({ mod: "imdo-harness", kind: "dialog", width: 420, height: 300, props: { role: "dialog", kind: "add_note" } }),
+                    onClick: () => openOverlay({ mod: "imdo-harness", kind: "dialog", width: 0.84, height: 0.78, props: { role: "dialog", kind: "add_note" } }),
                   })
                 )
             )

@@ -1,10 +1,10 @@
 import { div } from "gpui-kit";
-import { h_flex, v_flex, Input, Textarea } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { shared, setShared, openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { SELECTED_DISC_KEY } from "./state.js";
 import { getModelConfig, shortModelLabel } from "./quota.js";
-import { addRawNote, deleteNote, resetNoteToRaw, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
+import { deleteNote, resetNoteToRaw, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
 
 export function renderDiscussView(view, t) {
   const snapshot = view.snapshot;
@@ -88,91 +88,24 @@ export function renderDiscussView(view, t) {
               )
             )
         )
-        // Quick Add Composer
+        // Full-height button to open spacious Add Note modal (almost full screen)
         .child(
-          neoCard(t, { pad: 10, gap: 7, borderColor: t.accent })
-            .child(div().text_size(10).font_bold().text_color(t.muted).child("NEW RAW NOTE"))
-            .child(
-              div()
-                .rounded(8)
-                .bg(t.canvas)
-                .border_1()
-                .border_color(t.input)
-                .px(8)
-                .py(5)
-                .text_size(11.5)
-                .text_color(t.foreground)
-                .child(Input.new(view.noteTitleInput))
-            )
-            .child(
-              div()
-                .rounded(8)
-                .bg(t.canvas)
-                .border_1()
-                .border_color(t.input)
-                .px(8)
-                .py(5)
-                .h(62)
-                .text_size(11)
-                .text_color(t.foreground)
-                .child(Textarea.new(view.noteBodyInput))
-            )
-            .child(
-              h_flex()
-                .items_center()
-                .justify_between()
-                .gap(6)
-                .child(
-                  h_flex()
-                    .gap(4)
-                    .children(
-                      ["low", "med", "high"].map((p) => {
-                        const active = view.notePriority === p;
-                        const col = p === "high" ? t.unknown : p === "med" ? t.blocked : t.done;
-                        return div()
-                          .id(`prio-${p}`)
-                          .px(6)
-                          .h(22)
-                          .rounded(6)
-                          .flex()
-                          .items_center()
-                          .bg(active ? col : t.raised)
-                          .border_1()
-                          .border_color(active ? "#05060a" : t.border)
-                          .text_size(9)
-                          .font_bold()
-                          .text_color(active ? "#0b0c12" : t.muted)
-                          .cursor_pointer()
-                          .on_click((_e, cx) => {
-                            view.notePriority = p;
-                            cx.notify();
-                          })
-                          .child(p.toUpperCase());
-                      })
-                    )
-                )
-                .child(
-                  neoButton("note-save-btn", "SAVE", t, {
-                    solid: true,
-                    bg: t.solid,
-                    fg: t.solid_foreground,
-                    h: 26,
-                    size: 10,
-                    onClick: (_e, cx) => {
-                      const title = view.noteTitleInput.value();
-                      const body = view.noteBodyInput.value();
-                      if (!title.trim() && !body.trim()) return;
-                      cx.spawn(async (cx) => {
-                        await addRawNote({ title, body, priority: view.notePriority }, snapshot);
-                        view.noteTitleInput.set_value("");
-                        view.noteBodyInput.set_value("");
-                        await view.reloadAsync();
-                        cx.notify();
-                      });
-                    },
-                  })
-                )
-            )
+          neoButton("notes-open-composer", "+ TAMBAH NOTE BARU", t, {
+            solid: true,
+            bg: t.solid,
+            fg: t.solid_foreground,
+            icon: "plus",
+            h: 34,
+            size: 11,
+            onClick: () =>
+              openOverlay({
+                mod: "imdo-harness",
+                kind: "dialog",
+                width: 0.84,
+                height: 0.78,
+                props: { role: "dialog", kind: "add_note" },
+              }),
+          }).w_full()
         )
         // Notes List
         .child(
