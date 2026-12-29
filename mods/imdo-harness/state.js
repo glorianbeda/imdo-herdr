@@ -174,7 +174,7 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
   return ok;
 }
 
-/** Pulls remote JSON if newer/present so discussions/logs written by remote agents show up in Herdr. */
+/** Pulls remote JSON if present AND mirrors it to local disk cache so data survives when the server shuts down. */
 async function readJsonWithRemote(info, fileName, fallback) {
   const localPath = `${imdoBase(info)}/${fileName}`;
   if (info?.remote && info?.machine && info?.remoteFolder && !checking()) {
@@ -183,10 +183,20 @@ async function readJsonWithRemote(info, fileName, fallback) {
       const rawRemote = await readTextFile(remotePath, { on: info.machine });
       if (rawRemote) {
         const parsed = JSON.parse(rawRemote);
+        // Keep local cache updated for offline / server-down resilience.
+        try {
+          const prevLocal = await readTextFile(localPath);
+          if (prevLocal !== rawRemote) {
+            await ensureDir(imdoBase(info));
+            await writeTextFile(localPath, rawRemote, prevLocal ?? null);
+          }
+        } catch {
+          // ignore cache write failure
+        }
         return { data: parsed, raw: rawRemote, fromRemote: true };
       }
     } catch {
-      // fall back to local cache
+      // remote offline/unreachable — fall back to local disk cache
     }
   }
   return readJsonSafe(localPath, fallback);
