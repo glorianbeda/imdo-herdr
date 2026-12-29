@@ -1,6 +1,51 @@
-import { run, hc, notify, setShared } from "herdr";
-import { writeImdoJson, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
+import { run, hc, exec, notify, shared, setShared, agents, spaces } from "herdr";
+import { writeImdoJson, bumpRev, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
 import { resolveModelForTrack, shortModelLabel } from "./quota.js";
+
+export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
+
+export function getRunMode() {
+  return shared(RUN_MODE_KEY) === "headless" ? "headless" : "reuse";
+}
+
+function machineOf(addr) {
+  if (!addr || typeof addr !== "string") return null;
+  const i = addr.indexOf("/");
+  return i > 0 ? addr.slice(0, i) : null;
+}
+
+/** Finds an existing IDLE live agent tab on the active machine to reuse instead of spawning a new tab. */
+function findReusableAgent(worker, targetMachine, trackHint = null) {
+  const list = agents();
+  const wName = String(worker?.name ?? "").toLowerCase();
+  const tHint = String(trackHint || worker?.track || "").toLowerCase();
+
+  const onMachine = list.filter(
+    (a) => machineOf(a.address) === (targetMachine ?? null) && (a.status === "idle" || a.status === "done")
+  );
+  // 1. Exact worker terminal match
+  if (worker?.terminal) {
+    const exact = onMachine.find((a) => a.address === worker.terminal);
+    if (exact) return exact;
+  }
+  // 2. Same worker name in tab/pane title
+  if (wName) {
+    const byName = onMachine.find((a) => {
+      const tn = `${a.tab_name ?? ""} ${a.pane_name ?? ""}`.toLowerCase();
+      return tn.includes(wName);
+    });
+    if (byName) return byName;
+  }
+  // 3. Same track/role tab (e.g. "discuss", "deploy")
+  if (tHint && ["discuss", "deploy", "a", "b", "c"].includes(tHint)) {
+    const byTrack = onMachine.find((a) => {
+      const tn = (a.tab_name ?? "").toLowerCase();
+      return tn.includes(`· ${tHint}`) || tn.endsWith(` ${tHint}`);
+    });
+    if (byTrack) return byTrack;
+  }
+  return null;
+}
 
 function nextId(items, prefix) {
   let max = 0;
@@ -48,18 +93,96 @@ export async function appendEvent(evt, snapshot) {
 }
 
 export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}) {
+  const activeSpace = spaces().find((s) => s.active) ?? null;
+  const targetMachine = snapshot?.info?.machine ?? activeSpace?.machine ?? null;
   const folder = snapshot?.info?.remote ? undefined : snapshot?.info?.dir;
+  const remoteCwd = snapshot?.info?.remote ? (snapshot?.info?.remoteFolder || undefined) : snapshot?.info?.dir;
   const tabName = `${worker.name} · ${worker.track || worker.role}`;
   const baseArgv = Array.isArray(worker.command) && worker.command.length > 0 ? [...worker.command] : ["agy"];
   const chosenModel = opts.model || resolveModelForTrack(opts.scope || worker.track);
   const isAgy = baseArgv[0] === "agy" || String(baseArgv[0]).endsWith("/agy");
   const prompt = (taskPrompt ?? "").trim();
+  const mode = opts.forceNew ? "new" : getRunMode();
+  const allowHeadless = isAgy && prompt && (opts.scope === "discuss" || opts.scope === "deploy");
 
+  // Helper to record dispatch history in LOGS
+  const logDispatch = async (statusLabel, extraMsg = "") => {
+    if (!snapshot || !prompt) return;
+    await appendEvent(
+      {
+        kind: opts.logKind ?? (opts.scope === "discuss" ? "discuss" : opts.scope === "deploy" ? "deploy" : "task"),
+        worker: worker.name,
+        node: opts.node ?? null,
+        task: opts.taskId ?? null,
+        model: shortModelLabel(chosenModel),
+        status: statusLabel,
+        message: extraMsg || opts.summary || prompt.slice(0, 90),
+        prompt,
+      },
+      snapshot
+    );
+  };
+
+  // MODE 1: HEADLESS (-p) — runs silently in background with ZERO new terminal tabs!
+  if (mode === "headless" && allowHeadless) {
+    await logDispatch("running", `[HEADLESS] ${opts.summary || prompt.slice(0, 75)}`);
+    notify({
+      title: `Running silently: ${worker.name} (${shortModelLabel(chosenModel)})`,
+      body: `No new tab opened (HEADLESS -p) · ${opts.taskId ?? ""}`,
+      level: "info",
+      timeout: 3200,
+    });
+    // Pass prompt via argv positional to avoid shell quoting hazards
+    const safeCmd = 'export PATH="$HOME/.local/bin:$PATH"; agy --model "$1" -p "$2"';
+    void (async () => {
+      try {
+        const res = await exec("bash", ["-c", safeCmd, "_", chosenModel, prompt], {
+          on: targetMachine,
+          cwd: remoteCwd,
+          timeout: 300000,
+        });
+        await logDispatch(res.code === 0 ? "completed" : "failed", `[HEADLESS DONE] ${opts.summary || opts.taskId || ""}`);
+        bumpRev();
+        notify({
+          title: res.code === 0 ? `${worker.name} selesai!` : `${worker.name} gagal (code ${res.code})`,
+          body: (res.stdout || res.stderr || "Check NOTES/LOGS tab").trim().slice(0, 90),
+          level: res.code === 0 ? "success" : "warning",
+          timeout: 4500,
+        });
+      } catch (e) {
+        await logDispatch("failed", `[HEADLESS ERROR] ${String(e?.message ?? e).slice(0, 80)}`);
+      }
+    })();
+    return;
+  }
+
+  // MODE 2 (DEFAULT): REUSE EXISTING IDLE WORKER TAB — prevents RAM bloat & tab clutter!
+  if (mode === "reuse" && prompt) {
+    const reusable = findReusableAgent(worker, targetMachine, opts.scope || worker.track);
+    if (reusable) {
+      try {
+        await hc(["send", reusable.address, prompt]);
+        switchCenterView("terminal-view");
+        run("agent.focus", { terminal: reusable.address });
+        await logDispatch("dispatched", `[REUSED ${reusable.address}] ${opts.summary || prompt.slice(0, 70)}`);
+        notify({
+          title: `Reused ${worker.name} (${shortModelLabel(chosenModel)})`,
+          body: `Sent to existing tab ${reusable.address} — zero new tab!`,
+          level: "success",
+          timeout: 2800,
+        });
+        return;
+      } catch {
+        // Fall through to spawn a new tab only if reusing failed
+      }
+    }
+  }
+
+  // Fallback: Open ONE tab for this worker (reused for all subsequent prompts)
   const argv = [...baseArgv];
   if (isAgy && chosenModel && !argv.includes("--model")) {
     argv.push("--model", chosenModel);
   }
-  // agy requires -i/--prompt-interactive for an initial interactive prompt; positional args error out.
   if (isAgy && prompt) {
     argv.push("-i", prompt);
   }
@@ -72,27 +195,10 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
     focus: true,
   });
   switchCenterView("terminal-view");
-
-  // Record core dispatch prompt in history logs
-  if (snapshot && prompt) {
-    await appendEvent(
-      {
-        kind: opts.logKind ?? (opts.scope === "discuss" ? "discuss" : opts.scope === "deploy" ? "deploy" : "task"),
-        worker: worker.name,
-        node: opts.node ?? null,
-        task: opts.taskId ?? null,
-        model: shortModelLabel(chosenModel),
-        status: "dispatched",
-        message: opts.summary ?? prompt.slice(0, 90),
-        prompt,
-      },
-      snapshot
-    );
-  }
-
+  await logDispatch("dispatched");
   notify({
-    title: `Dispatched to ${worker.name} (${shortModelLabel(chosenModel)})`,
-    body: prompt ? prompt.slice(0, 80) : `Started ${worker.label || worker.role}`,
+    title: `Started ${worker.name} (${shortModelLabel(chosenModel)})`,
+    body: prompt ? prompt.slice(0, 80) : `Opened reusable tab for ${worker.label || worker.role}`,
     level: "info",
     timeout: 3200,
   });
@@ -349,7 +455,14 @@ export async function pickAllRecommended(discId, snapshot) {
 
 function pickIdleWorker(mergedWorkers, predicate, fallback) {
   const pool = mergedWorkers.filter((w) => !w.unmanaged && predicate(w));
-  return pool.find((w) => w.status === "idle") ?? pool.find((w) => w.status !== "working" && w.status !== "blocked") ?? pool[0] ?? fallback;
+  // Prefer an idle worker that ALREADY has a live reusable tab (zero extra RAM / tab clutter!)
+  return (
+    pool.find((w) => (w.status === "idle" || w.status === "done") && Boolean(w.terminal)) ??
+    pool.find((w) => w.status === "idle") ??
+    pool.find((w) => w.status !== "working" && w.status !== "blocked") ??
+    pool[0] ??
+    fallback
+  );
 }
 
 export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {

@@ -3,7 +3,8 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode } from "./actions.js";
+import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
   const snapshot = view.snapshot;
@@ -162,13 +163,29 @@ export function renderDashboard(view, t) {
                       .child(div().text_size(10.5).font_bold().text_color(t.foreground).child("MODEL ROUTING"))
                   )
                   .child(
-                    neoButton("dash-pick-default-model", shortModelLabel(mcfg.default), t, {
-                      h: 21,
-                      px: 7,
-                      size: 9,
-                      onClick: () =>
-                        openOverlay({ mod: "imdo-harness", kind: "dialog", width: 470, height: 470, props: { role: "dialog", kind: "pick_model", scope: "default" } }),
-                    })
+                    h_flex()
+                      .gap(4)
+                      .child(
+                        neoButton("dash-runmode-btn", getRunMode() === "headless" ? "BG (-p)" : "REUSE TAB", t, {
+                          solid: true,
+                          bg: getRunMode() === "headless" ? t.blocked : t.done,
+                          fg: "#0b0c12",
+                          h: 21,
+                          px: 6,
+                          size: 8.5,
+                          tooltip: "REUSE TAB: pakai ulang 1 tab per worker (hemat RAM). BG (-p): jalankan /discuss & /deploy di background tanpa buka tab.",
+                          onClick: () => setShared(RUN_MODE_KEY, getRunMode() === "headless" ? "reuse" : "headless"),
+                        })
+                      )
+                      .child(
+                        neoButton("dash-pick-default-model", shortModelLabel(mcfg.default), t, {
+                          h: 21,
+                          px: 7,
+                          size: 9,
+                          onClick: () =>
+                            openOverlay({ mod: "imdo-harness", kind: "dialog", width: 470, height: 470, props: { role: "dialog", kind: "pick_model", scope: "default" } }),
+                        })
+                      )
                   )
               )
               .child(
