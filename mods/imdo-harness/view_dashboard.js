@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote } from "./actions.js";
 
 export function renderDashboard(view, t) {
   const snapshot = view.snapshot;
@@ -511,8 +511,29 @@ export function renderDashboard(view, t) {
                   .gap(6)
                   .cursor_pointer()
                   .on_click(() => switchCenterView("discuss-view"))
-                  .child(div().text_size(10.5).text_color(t.foreground).truncate().child(`${n.id}: ${n.title}`))
-                  .child(neoBadge(n.status.toUpperCase(), n.status === "discussing" ? t.blocked : t.accent, "#0b0c12", { h: 16, px: 4, size: 8 }))
+                  .child(div().text_size(10.5).text_color(t.foreground).truncate().flex_1().min_w_0().child(`${n.id}: ${n.title}`))
+                  .child(
+                    h_flex()
+                      .gap(4)
+                      .flex_none()
+                      .items_center()
+                      .when(n.status === "discussing", (el) =>
+                        el.child(
+                          neoButton(`dash-retry-${n.id}`, "", t, {
+                            icon: "refresh",
+                            iconSize: 10,
+                            h: 18,
+                            px: 5,
+                            tooltip: `Retry /discuss ${n.id}`,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              triggerDiscussForNote(n, snapshot, merged);
+                            },
+                          })
+                        )
+                      )
+                      .child(neoBadge(n.status.toUpperCase(), n.status === "discussing" ? t.blocked : t.accent, "#0b0c12", { h: 16, px: 4, size: 8 }))
+                  )
               )
             )
             .child(

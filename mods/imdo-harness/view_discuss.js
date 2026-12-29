@@ -4,7 +4,7 @@ import { shared, setShared, openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { SELECTED_DISC_KEY } from "./state.js";
 import { getModelConfig, shortModelLabel } from "./quota.js";
-import { addRawNote, deleteNote, selectDiscussionOption, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
+import { addRawNote, deleteNote, resetNoteToRaw, selectDiscussionOption, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
 
 export function renderDiscussView(view, t) {
   const snapshot = view.snapshot;
@@ -162,6 +162,7 @@ export function renderDiscussView(view, t) {
                   .child(
                     h_flex()
                       .justify_end()
+                      .gap(5)
                       .pt(2)
                       .when(n.status === "raw", (el) =>
                         el.child(
@@ -175,14 +176,51 @@ export function renderDiscussView(view, t) {
                           })
                         )
                       )
+                      .when(n.status === "discussing" && !n.discussion_id, (el) =>
+                        el
+                          .child(
+                            neoButton(`nreset-${n.id}`, "RESET", t, {
+                              h: 23,
+                              px: 8,
+                              size: 9,
+                              tooltip: "Kembalikan status note ke RAW",
+                              onClick: () => resetNoteToRaw(n.id, snapshot),
+                            })
+                          )
+                          .child(
+                            neoButton(`nretry-${n.id}`, "RETRY /DISCUSS", t, {
+                              solid: true,
+                              bg: t.blocked,
+                              fg: "#0b0c12",
+                              icon: "refresh",
+                              iconSize: 10,
+                              h: 23,
+                              size: 9,
+                              tooltip: "Kirim ulang note ini ke Analyst /discuss",
+                              onClick: () => triggerDiscussForNote(n, snapshot, merged),
+                            })
+                          )
+                      )
                       .when(Boolean(n.discussion_id), (el) =>
-                        el.child(
-                          neoButton(`nview-${n.id}`, `OPEN ${n.discussion_id}`, t, {
-                            h: 22,
-                            size: 9,
-                            onClick: () => setShared(SELECTED_DISC_KEY, n.discussion_id),
-                          })
-                        )
+                        el
+                          .child(
+                            neoButton(`nretry2-${n.id}`, "RETRY", t, {
+                              icon: "refresh",
+                              iconSize: 10,
+                              h: 22,
+                              px: 7,
+                              size: 8.5,
+                              tooltip: "Jalankan ulang /discuss jika belum lengkap",
+                              onClick: () => triggerDiscussForNote(n, snapshot, merged),
+                            })
+                          )
+                          .child(
+                            neoButton(`nview-${n.id}`, `OPEN ${n.discussion_id}`, t, {
+                              h: 22,
+                              size: 9,
+                              onClick: () => setShared(SELECTED_DISC_KEY, n.discussion_id),
+                            })
+                          )
                       )
                   );
               })

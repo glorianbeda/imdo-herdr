@@ -191,14 +191,34 @@ export function renderKanbanView(view, t) {
                     .child(neoBadge(it.id, t.blocked, "#0b0c12", { h: 16, px: 5, size: 8.5 }))
                     .child(div().text_size(11).font_semibold().text_color(t.foreground).child(it.topic || it.title))
                     .child(
-                      neoButton(`kb-pick-${it.id}`, "CHOOSE OPTIONS", t, {
-                        solid: true,
-                        bg: t.blocked,
-                        fg: "#0b0c12",
-                        h: 21,
-                        size: 9,
-                        onClick: () => switchCenterView("discuss-view"),
-                      })
+                      h_flex()
+                        .gap(4)
+                        .when(it.kind === "note", (el) =>
+                          el.child(
+                            neoButton(`kb-retry-${it.id}`, "RETRY", t, {
+                              solid: true,
+                              bg: t.blocked,
+                              fg: "#0b0c12",
+                              icon: "refresh",
+                              iconSize: 9,
+                              h: 21,
+                              size: 9,
+                              onClick: () => triggerDiscussForNote(it, snapshot, merged),
+                            }).flex_1()
+                          )
+                        )
+                        .when(it.kind !== "note", (el) =>
+                          el.child(
+                            neoButton(`kb-pick-${it.id}`, "CHOOSE OPTIONS", t, {
+                              solid: true,
+                              bg: t.blocked,
+                              fg: "#0b0c12",
+                              h: 21,
+                              size: 9,
+                              onClick: () => switchCenterView("discuss-view"),
+                            }).flex_1()
+                          )
+                        )
                     )
                 )
           )

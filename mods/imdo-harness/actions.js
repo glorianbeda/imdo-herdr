@@ -209,6 +209,14 @@ export async function deleteNote(noteId, snapshot) {
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
 }
 
+export async function resetNoteToRaw(noteId, snapshot) {
+  const notes = (snapshot.notes ?? []).map((n) =>
+    n.id === noteId ? { ...n, status: "raw", discussion_id: null, updated_at: new Date().toISOString() } : n
+  );
+  await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+  notify({ title: `${noteId} reset to RAW`, body: "Siap dikirim ulang ke /discuss.", level: "info", timeout: 2200 });
+}
+
 export async function selectDiscussionOption(discId, questionId, optionKey, snapshot) {
   const discussions = (snapshot.discussions ?? []).map((d) => {
     if (d.id !== discId) return d;
