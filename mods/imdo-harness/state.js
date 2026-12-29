@@ -238,6 +238,7 @@ export function normalizeDiscussions(data) {
               title: String(q.title ?? ""),
               prompt: String(q.prompt ?? q.question ?? q.title ?? `Question ${qi + 1}`),
               context: String(q.context ?? ""),
+              technical_note: String(q.technical_note ?? ""),
               options: opts,
               selected: q.selected ?? q.chosen ?? null,
               custom_note: String(q.custom_note ?? ""),

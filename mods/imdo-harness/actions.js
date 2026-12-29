@@ -358,7 +358,7 @@ export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
     n.id === note.id ? { ...n, status: "discussing", updated_at: new Date().toISOString() } : n
   );
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
-  const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}. Simpan pertanyaan opsi jawaban A/B/C terstruktur ke .imdo/discussions.json agar user bisa memilih di Herdr Harness.`;
+  const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}. Simpan ke .imdo/discussions.json (format canonical: { "version": 1, "discussions": [{ "id": "${note.id}", "note_id": "${note.id}", "topic": "...", "status": "awaiting_user", "summary": "...", "questions": [{ "id": "${note.id}-Q1", "title": "...", "prompt": "...", "context": "...", "technical_note": "...", "options": [{ "key": "A", "label": "...", "description": "...", "pros": "...", "cons": "...", "recommended": true }], "selected": null }] }] }). WAJIB pakai bahasa Indonesia sederhana yang to the point dan mudah dipahami user, TANPA jargon teknis/nama file/nama variabel di judul, pertanyaan, konteks, maupun deskripsi opsi — tapi JANGAN hilangkan detail penting (perilaku, angka, batasan, kelebihan/kekurangan). Taruh detail teknis/nama file hanya di field technical_note.`;
   await spawnWorkerSession(analyst, prompt, snapshot, {
     scope: "discuss",
     logKind: "discuss",

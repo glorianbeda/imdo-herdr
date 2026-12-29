@@ -397,6 +397,18 @@ export function renderDiscussView(view, t) {
                                 .child(q.context)
                             )
                           )
+                          .when(Boolean(q.technical_note), (r) =>
+                            r.child(
+                              div()
+                                .px(8)
+                                .py(4)
+                                .rounded(6)
+                                .bg(t.raised)
+                                .text_size(9)
+                                .text_color(t.dim)
+                                .child(`Catatan teknis: ${q.technical_note}`)
+                            )
+                          )
                       )
                       .child(
                         v_flex()
