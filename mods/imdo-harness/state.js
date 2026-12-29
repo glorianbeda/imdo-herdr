@@ -227,14 +227,71 @@ async function scanTasks(info) {
   }
 }
 
+/** Detects overlapping file claims or duplicate task assignments between active workers. */
+export function detectOverlaps(claims = [], workers = []) {
+  const activeClaims = claims.filter((c) => c && c.status !== "released");
+  const found = [];
+
+  for (let i = 0; i < activeClaims.length; i++) {
+    for (let j = i + 1; j < activeClaims.length; j++) {
+      const a = activeClaims[i];
+      const b = activeClaims[j];
+      if (!a.worker || !b.worker || a.worker === b.worker) continue;
+      const filesA = Array.isArray(a.files) ? a.files : [];
+      const filesB = Array.isArray(b.files) ? b.files : [];
+      for (const fa of filesA) {
+        for (const fb of filesB) {
+          if (fa === fb || fa.startsWith(fb + "/") || fb.startsWith(fa + "/")) {
+            found.push({
+              id: `AUTO-${a.task_id || i}-${b.task_id || j}`,
+              status: "open",
+              kind: "file_overlap",
+              target: fa === fb ? fa : `${fa} <-> ${fb}`,
+              workers: [a.worker, b.worker],
+              tasks: [a.task_id, b.task_id].filter(Boolean),
+              summary: `${a.worker} (${a.task_id}) dan ${b.worker} (${b.task_id}) mengklaim file yang sama/overlap.`,
+              auto: true,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // Also detect two configured workers simultaneously assigned the same task ID.
+  const byTask = new Map();
+  for (const w of workers) {
+    if (!w.current_task || w.status === "idle" || w.status === "done") continue;
+    const prev = byTask.get(w.current_task);
+    if (prev && prev.id !== w.id) {
+      found.push({
+        id: `AUTO-TASK-${w.current_task}`,
+        status: "open",
+        kind: "duplicate_task",
+        target: w.current_task,
+        workers: [prev.name, w.name],
+        tasks: [w.current_task],
+        summary: `${prev.name} dan ${w.name} sama-sama memegang task ${w.current_task}.`,
+        auto: true,
+      });
+    } else {
+      byTask.set(w.current_task, w);
+    }
+  }
+
+  return found;
+}
+
 /** Loads complete harness snapshot from disk & merges live Herdr sessions. */
 export async function loadSnapshot() {
   const info = resolveProjectDir();
   const base = imdoBase(info);
-  const [notesRes, discRes, workersRes, stateRes, scanned] = await Promise.all([
+  const [notesRes, discRes, workersRes, claimsRes, conflictsRes, stateRes, scanned] = await Promise.all([
     readJsonSafe(`${base}/notes.json`, defaultNotes()),
     readJsonSafe(`${base}/discussions.json`, defaultDiscussions()),
     readJsonSafe(`${base}/workers.json`, { version: 1, workers: defaultWorkers() }),
+    readJsonSafe(`${base}/claims.json`, { version: 1, claims: [] }),
+    readJsonSafe(`${base}/conflicts.json`, { version: 1, conflicts: [] }),
     readJsonSafe(`${base}/state.json`, defaultState()),
     scanTasks(info),
   ]);
@@ -244,6 +301,14 @@ export async function loadSnapshot() {
   const rawWorkers = Array.isArray(workersRes.data?.workers) && workersRes.data.workers.length > 0
     ? workersRes.data.workers
     : defaultWorkers();
+  const claims = Array.isArray(claimsRes.data?.claims) ? claimsRes.data.claims : [];
+  const storedConflicts = Array.isArray(conflictsRes.data?.conflicts) ? conflictsRes.data.conflicts : [];
+  const autoOverlaps = detectOverlaps(claims, rawWorkers);
+  const mergedConflictIds = new Set(storedConflicts.map((c) => c.id));
+  const conflicts = [
+    ...storedConflicts,
+    ...autoOverlaps.filter((a) => !mergedConflictIds.has(a.id)),
+  ];
   const state = { ...defaultState(), ...(stateRes.data ?? {}) };
   if (scanned.gitVersion) state.current_version = scanned.gitVersion;
 
@@ -253,6 +318,8 @@ export async function loadSnapshot() {
     notes,
     discussions,
     workers: rawWorkers,
+    claims,
+    conflicts,
     state,
     tasks: scanned.tasks,
     activeFolder: scanned.activeFolder,

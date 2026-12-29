@@ -1,6 +1,6 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
-import { props, theme, shared, window, checking } from "herdr";
+import { props, theme, shared, window, checking, notify } from "herdr";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
 import { refreshQuota, refreshModels } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -19,6 +19,7 @@ export default class ImdoHarness extends View {
     this.lastDir = "";
     this.notePriority = "med";
     this.dlgTrack = "A";
+    this.seenConflicts = new Set();
     this.snapshot = {
       info: resolveProjectDir(),
       notes: [],
@@ -70,6 +71,19 @@ export default class ImdoHarness extends View {
       this.snapshot = snap;
       this.lastDir = snap.info?.dir ?? "";
       this.mergedWorkers = mergeLiveWorkers(snap.workers, snap.tasks);
+      if (this.role === "dashboard" && !checking()) {
+        for (const cf of snap.conflicts ?? []) {
+          if (cf.status === "open" && !this.seenConflicts.has(cf.id)) {
+            this.seenConflicts.add(cf.id);
+            notify({
+              title: `Worker Conflict: ${cf.target}`,
+              body: cf.summary || "Klik DISCUSS FIX di Dashboard untuk bahas penyelesaiannya.",
+              level: "warning",
+              timeout: 6000,
+            });
+          }
+        }
+      }
     } catch {
       // keep previous snapshot
     }

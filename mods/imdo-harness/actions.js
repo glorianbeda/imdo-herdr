@@ -51,9 +51,81 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
   });
 }
 
+export async function recordConflict({ kind, target, workers, tasks, summary }, snapshot) {
+  const existing = (snapshot.conflicts ?? []).filter((c) => !c.auto);
+  const id = nextId(existing, "CF");
+  const entry = {
+    id,
+    status: "open",
+    kind: kind || "file_overlap",
+    target: target || "unknown",
+    workers: workers || [],
+    tasks: tasks || [],
+    summary: summary || "Collision detected between workers.",
+    resolution: null,
+    created_at: new Date().toISOString(),
+  };
+  await writeImdoJson("conflicts.json", { version: 1, conflicts: [entry, ...existing] }, snapshot.info);
+  notify({
+    title: `Conflict ${id}: ${workers.join(" vs ")}`,
+    body: entry.summary,
+    level: "warning",
+    timeout: 5000,
+  });
+  return entry;
+}
+
+export async function resolveConflict(conflictId, resolution, snapshot) {
+  const stored = (snapshot.conflicts ?? []).filter((c) => !c.auto);
+  const next = stored.map((c) =>
+    c.id === conflictId ? { ...c, status: resolution === "waiting" ? "waiting" : "resolved", resolution, updated_at: new Date().toISOString() } : c
+  );
+  await writeImdoJson("conflicts.json", { version: 1, conflicts: next }, snapshot.info);
+  notify({
+    title: resolution === "waiting" ? `Queued ${conflictId} (WAIT)` : `Resolved ${conflictId}`,
+    body: resolution === "waiting" ? "Worker menunggu sampai lock selesai dilepas." : "Konflik ditandai selesai.",
+    level: resolution === "waiting" ? "info" : "success",
+    timeout: 2800,
+  });
+}
+
+export async function discussConflict(conflict, snapshot, mergedWorkers) {
+  const title = `Fix conflict ${conflict.id}: ${conflict.target}`;
+  const body = `${conflict.summary}\nWorkers: ${(conflict.workers ?? []).join(", ")}\nTasks: ${(conflict.tasks ?? []).join(", ")}\nOpsi yang perlu didiskusikan: A) WAIT sampai pemegang lock selesai, B) SPLIT file/modul agar terisolasi, C) MERGE ke satu worker.`;
+  const note = await addRawNote({ title, body, priority: "high" }, snapshot);
+  await resolveConflict(conflict.id, "discussing", snapshot);
+  await triggerDiscussForNote(note, snapshot, mergedWorkers);
+}
+
 export async function sendTaskToWorker(worker, task, snapshot) {
-  const prompt = `/do ${task.id} — Worker: ${worker.name} (${worker.label}). Read ${task.path} and execute strictly within Track ${task.track} boundaries.`;
-  // Persist worker assignment
+  // Pre-dispatch collision guard: refuse duplicate assignment or active claim collision.
+  const holder = (snapshot.workers ?? []).find(
+    (w) => w.id !== worker.id && w.current_task === task.id && w.status !== "idle" && w.status !== "done"
+  );
+  const claimHolder = (snapshot.claims ?? []).find(
+    (c) => c.status !== "released" && c.worker !== worker.name && c.task_id === task.id
+  );
+  if (holder || claimHolder || task.locked) {
+    const otherName = holder?.name ?? claimHolder?.worker ?? "another worker";
+    await recordConflict(
+      {
+        kind: "duplicate_task",
+        target: task.id,
+        workers: [otherName, worker.name],
+        tasks: [task.id],
+        summary: `${worker.name} mencoba mengambil ${task.id}, tapi sedang dikunci/dikerjakan oleh ${otherName}. Tunggu atau diskusikan.`,
+      },
+      snapshot
+    );
+    const workers = (snapshot.workers ?? []).map((w) =>
+      w.id === worker.id ? { ...w, status: "blocked", current_task: task.id, current_title: `Waiting on ${otherName}` } : w
+    );
+    await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+    return false;
+  }
+
+  const prompt = `/do ${task.id} — Worker: ${worker.name} (${worker.label}). Read ${task.path} and execute strictly within Track ${task.track} boundaries. Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user.`;
+  // Persist worker assignment + claim stub
   const workers = (snapshot.workers ?? []).map((w) =>
     w.id === worker.id
       ? { ...w, status: "working", current_task: task.id, current_title: task.title }
@@ -71,12 +143,13 @@ export async function sendTaskToWorker(worker, task, snapshot) {
       await hc(["send", worker.terminal, prompt]);
       focusWorkerTerminal(worker);
       notify({ title: `Sent ${task.id} to ${worker.name}`, body: task.title, level: "success", timeout: 2500 });
-      return;
+      return true;
     } catch {
       // fall through to spawn new session
     }
   }
   await spawnWorkerSession(worker, prompt, snapshot, { scope: task.track });
+  return true;
 }
 
 export async function autoDispatchTasks(snapshot, mergedWorkers) {

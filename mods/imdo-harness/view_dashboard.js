@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict } from "./actions.js";
 
 export function renderDashboard(view, t) {
   const snapshot = view.snapshot;
@@ -284,6 +284,94 @@ export function renderDashboard(view, t) {
                   })
                 )
             )
+        )
+        // 2.5) WORKER CONFLICTS & FILE LOCKS GUARD
+        .child(
+          (() => {
+            const openConflicts = (snapshot?.conflicts ?? []).filter((c) => c.status === "open" || c.status === "waiting");
+            const activeClaims = (snapshot?.claims ?? []).filter((c) => c.status !== "released");
+            if (openConflicts.length === 0) {
+              return h_flex()
+                .px(10)
+                .py(7)
+                .rounded(10)
+                .bg(t.surface)
+                .border_2()
+                .border_color(t.border)
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(div().size(7).rounded_full().bg(t.done))
+                    .child(div().text_size(10).font_bold().text_color(t.muted).child("LOCK GUARD: NO CONFLICTS"))
+                )
+                .child(neoBadge(`${activeClaims.length} LOCKS`, t.raised, t.dim, { border: t.border, h: 16, px: 5, size: 8 }));
+            }
+            return neoCard(t, { borderColor: t.unknown, pad: 10, gap: 7 })
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .child(div().text_size(10.5).font_bold().text_color(t.unknown).child(`CONFLICTS (${openConflicts.length})`))
+                  .child(neoBadge("LOCKED", t.unknown, "#0b0c12", { h: 16, px: 5, size: 8 }))
+              )
+              .children(
+                openConflicts.slice(0, 3).map((cf) =>
+                  v_flex()
+                    .p(8)
+                    .gap(5)
+                    .rounded(8)
+                    .bg("#2b131b")
+                    .border_1()
+                    .border_color(t.unknown)
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(5)
+                        .child(div().text_size(10.5).font_bold().text_color(t.foreground).truncate().child(`${cf.id} · ${cf.target}`))
+                        .child(neoBadge(cf.status === "waiting" ? "WAIT" : "OPEN", cf.status === "waiting" ? t.blocked : t.unknown, "#0b0c12", { h: 15, px: 4, size: 8 }))
+                    )
+                    .child(div().text_size(9.5).text_color(t.muted).child(cf.summary))
+                    .child(
+                      h_flex()
+                        .gap(4)
+                        .child(
+                          neoButton(`cf-disc-${cf.id}`, "DISCUSS FIX", t, {
+                            solid: true,
+                            bg: t.blocked,
+                            fg: "#0b0c12",
+                            h: 22,
+                            px: 7,
+                            size: 8.5,
+                            onClick: () => discussConflict(cf, snapshot, merged),
+                          }).flex_1()
+                        )
+                        .when(!cf.auto, (el) =>
+                          el
+                            .child(
+                              neoButton(`cf-wait-${cf.id}`, "WAIT", t, {
+                                h: 22,
+                                px: 7,
+                                size: 8.5,
+                                onClick: () => resolveConflict(cf.id, "waiting", snapshot),
+                              })
+                            )
+                            .child(
+                              neoButton(`cf-res-${cf.id}`, "OK", t, {
+                                h: 22,
+                                px: 7,
+                                size: 8.5,
+                                onClick: () => resolveConflict(cf.id, "resolved", snapshot),
+                              })
+                            )
+                        )
+                    )
+                )
+              );
+          })()
         )
         // 3) PENDING TASKS QUEUE
         .child(
