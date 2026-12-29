@@ -1,0 +1,128 @@
+{
+  "id": "root",
+  "title": "IMDO Harness",
+  "preview": "layouts/imdo.svg",
+  "type": "row",
+  "titlebar": "none",
+  "traffic_lights": [12, 16],
+  "theme": "imdo-dark",
+  "font": "JetBrains Mono",
+  "font_size": 13.5,
+  "ui_font": "Geist",
+  "background": "canvas",
+  "terminal_padding": [12, 14],
+  "gap": 10,
+  "padding": 10,
+  "resizable": true,
+  "children": [
+    {
+      "id": "workers-sidebar",
+      "type": "column",
+      "size": { "px": 292 },
+      "min": 220,
+      "max": 420,
+      "background": "chrome",
+      "radius": 14,
+      "border": { "width": 2, "color": "border" },
+      "children": [
+        {
+          "id": "workers-panel",
+          "type": "block",
+          "size": { "weight": 1 },
+          "content": { "mod": "imdo-harness", "props": { "role": "workers" } }
+        }
+      ]
+    },
+    {
+      "id": "work",
+      "type": "column",
+      "size": { "weight": 1 },
+      "min": 360,
+      "gap": 10,
+      "resizable": false,
+      "children": [
+        {
+          "id": "tabs-row",
+          "type": "block",
+          "size": { "px": 50 },
+          "background": "chrome",
+          "radius": 14,
+          "border": { "width": 2, "color": "border" },
+          "window_drag": true,
+          "content": { "mod": "imdo-harness", "props": { "role": "tabs" } }
+        },
+        {
+          "id": "center-stack",
+          "type": "stack",
+          "size": { "weight": 1 },
+          "active": "terminal-view",
+          "children": [
+            {
+              "id": "terminal-view",
+              "type": "block",
+              "content": {
+                "tab": "active",
+                "pane": {
+                  "gap": 10,
+                  "radius": 14,
+                  "background": "background",
+                  "lone": true,
+                  "border": { "width": 2, "color": "border" },
+                  "focus": { "width": 2, "color": "accent" },
+                  "header": {
+                    "content": { "mod": "imdo-harness", "props": { "role": "pane" } },
+                    "height": 34,
+                    "position": "top",
+                    "reveal": "always"
+                  }
+                }
+              }
+            },
+            {
+              "id": "kanban-view",
+              "type": "block",
+              "background": "chrome",
+              "radius": 14,
+              "border": { "width": 2, "color": "border" },
+              "content": { "mod": "imdo-harness", "props": { "role": "kanban" } }
+            },
+            {
+              "id": "discuss-view",
+              "type": "block",
+              "background": "chrome",
+              "radius": 14,
+              "border": { "width": 2, "color": "border" },
+              "content": { "mod": "imdo-harness", "props": { "role": "discuss" } }
+            },
+            {
+              "id": "flow-view",
+              "type": "block",
+              "background": "chrome",
+              "radius": 14,
+              "border": { "width": 2, "color": "border" },
+              "content": { "mod": "imdo-harness", "props": { "role": "flow" } }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dashboard-panel",
+      "type": "column",
+      "size": { "px": 360 },
+      "min": 290,
+      "max": 520,
+      "background": "chrome",
+      "radius": 14,
+      "border": { "width": 2, "color": "border" },
+      "children": [
+        {
+          "id": "dashboard-block",
+          "type": "block",
+          "size": { "weight": 1 },
+          "content": { "mod": "imdo-harness", "props": { "role": "dashboard" } }
+        }
+      ]
+    }
+  ]
+}

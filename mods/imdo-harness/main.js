@@ -1,0 +1,119 @@
+import { View } from "gpui-kit";
+import { InputState, TextareaState } from "gpui-base";
+import { props, theme, shared, window, checking } from "herdr";
+import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
+import { refreshQuota } from "./quota.js";
+import { renderWorkersSidebar } from "./view_workers.js";
+import { renderTabsBar } from "./view_tabs.js";
+import { renderPaneHeader } from "./view_pane.js";
+import { renderDashboard } from "./view_dashboard.js";
+import { renderKanbanView } from "./view_kanban.js";
+import { renderDiscussView } from "./view_discuss.js";
+import { renderFlowView } from "./view_flow.js";
+import { renderDialog } from "./view_dialogs.js";
+
+export default class ImdoHarness extends View {
+  init(_props, cx) {
+    this.role = props()?.role ?? "dialog";
+    this.lastRev = -1;
+    this.lastDir = "";
+    this.notePriority = "med";
+    this.dlgTrack = "A";
+    this.snapshot = {
+      info: resolveProjectDir(),
+      notes: [],
+      discussions: [],
+      workers: defaultWorkers(),
+      state: defaultState(),
+      tasks: [],
+      trackers: [],
+      activeFolder: null,
+    };
+    this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, []);
+
+    if (this.role === "discuss" || this.role === "dialog") {
+      this.noteTitleInput = InputState.new({ placeholder: "Short title (e.g. Fix export timeout)..." });
+      this.noteBodyInput = TextareaState.new({ placeholder: "Write your raw note or improvement idea...", rows: 3 });
+      this.dlgName = InputState.new({ placeholder: "e.g. Kira" });
+      this.dlgRole = InputState.new({ placeholder: "e.g. Frontend Architect" });
+    }
+
+    if (checking()) return;
+
+    this.reload(cx);
+
+    // Only the dashboard polls live Antigravity quota (shared with sidebar).
+    if (this.role === "dashboard") {
+      cx.spawn(async () => {
+        await refreshQuota({ force: true });
+      });
+      cx.timer.every(60000, () => {
+        if (window()?.visible === false) return;
+        refreshQuota({ force: false });
+      });
+    }
+
+    // Gentle disk state sync for active views.
+    if (this.role !== "pane") {
+      cx.timer.every(8000, (cx) => {
+        if (window()?.visible === false) return;
+        this.reload(cx);
+      });
+    }
+  }
+
+  async reloadAsync() {
+    try {
+      const snap = await loadSnapshot();
+      this.snapshot = snap;
+      this.lastDir = snap.info?.dir ?? "";
+      this.mergedWorkers = mergeLiveWorkers(snap.workers, snap.tasks);
+    } catch {
+      // keep previous snapshot
+    }
+  }
+
+  reload(cx) {
+    if (!cx || checking()) return;
+    cx.spawn(async (cx) => {
+      await this.reloadAsync();
+      cx.notify();
+    });
+  }
+
+  render(cx) {
+    const t = theme();
+
+    // React immediately to cross-mod mutations (notes saved, option chosen, worker added) & project switches.
+    const rev = Number(shared(REV_KEY) ?? 0);
+    const curDir = resolveProjectDir().dir;
+    if (!checking() && (rev !== this.lastRev || curDir !== this.lastDir)) {
+      this.lastRev = rev;
+      this.lastDir = curDir;
+      this.reload(cx);
+    }
+
+    // Always re-correlate configured workers with live Herdr agents() on every render.
+    this.mergedWorkers = mergeLiveWorkers(this.snapshot?.workers ?? defaultWorkers(), this.snapshot?.tasks ?? []);
+
+    switch (this.role) {
+      case "workers":
+        return renderWorkersSidebar(this, t);
+      case "tabs":
+        return renderTabsBar(this, t);
+      case "pane":
+        return renderPaneHeader(this, t);
+      case "dashboard":
+        return renderDashboard(this, t);
+      case "kanban":
+        return renderKanbanView(this, t);
+      case "discuss":
+        return renderDiscussView(this, t);
+      case "flow":
+        return renderFlowView(this, t);
+      case "dialog":
+      default:
+        return renderDialog(this, t);
+    }
+  }
+}

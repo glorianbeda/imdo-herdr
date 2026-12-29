@@ -1,0 +1,35 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "IMDO: Add Raw Note",
+      "command": "mod.open",
+      "args": { "name": "imdo-harness" },
+      "words": "note raw idea imdo"
+    },
+    {
+      "title": "IMDO: Show Kanban Board",
+      "command": "layout.select",
+      "args": { "stack": "center-stack", "child": "kanban-view" },
+      "words": "kanban tasks board imdo"
+    },
+    {
+      "title": "IMDO: Show Notes & Discuss",
+      "command": "layout.select",
+      "args": { "stack": "center-stack", "child": "discuss-view" },
+      "words": "notes discuss options imdo"
+    },
+    {
+      "title": "IMDO: Show Agent Flow Network",
+      "command": "layout.select",
+      "args": { "stack": "center-stack", "child": "flow-view" },
+      "words": "flow n8n graph network agents imdo"
+    },
+    {
+      "title": "IMDO: Toggle Right Dashboard",
+      "command": "layout.toggle",
+      "args": { "id": "dashboard-panel" },
+      "words": "dashboard quota workers imdo"
+    }
+  ]
+}

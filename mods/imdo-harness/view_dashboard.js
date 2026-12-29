@@ -1,0 +1,413 @@
+import { div } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { openOverlay } from "herdr";
+import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
+import { getQuota, refreshQuota } from "./quota.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal } from "./actions.js";
+
+export function renderDashboard(view, t) {
+  const snapshot = view.snapshot;
+  const merged = view.mergedWorkers;
+  const tasks = snapshot?.tasks ?? [];
+  const pendingTasks = tasks.filter((tk) => tk.status !== "completed");
+  const completedTasks = tasks.filter((tk) => tk.status === "completed");
+  const notes = snapshot?.notes ?? [];
+  const activeNotes = notes.filter((n) => n.status === "raw" || n.status === "discussing");
+  const awaitingDiscs = (snapshot?.discussions ?? []).filter((d) => d.status === "awaiting_user");
+  const decidedDiscs = (snapshot?.discussions ?? []).filter((d) => d.status === "decided");
+  const q = getQuota();
+  const buckets = q.buckets ?? [];
+  const configuredCount = (snapshot?.workers ?? []).length;
+  const curVersion = snapshot?.state?.current_version ?? "v0.1.0";
+  const allTasksDone = tasks.length > 0 && pendingTasks.length === 0;
+
+  return v_flex()
+    .size_full()
+    .min_h(0)
+    .bg(t.chrome)
+    .p(10)
+    .gap(10)
+    // Header
+    .child(
+      h_flex()
+        .h(32)
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(div().size(10).rounded(3).bg(t.solid).border_1().border_color("#05060a"))
+            .child(div().text_size(12.5).font_bold().text_color(t.foreground).child("DASHBOARD"))
+        )
+        .child(
+          neoButton("dash-refresh", "", t, {
+            icon: "refresh",
+            h: 26,
+            px: 7,
+            tooltip: "Refresh quota & workspace state",
+            onClick: () => {
+              view.reload();
+              refreshQuota({ force: true });
+            },
+          })
+        )
+    )
+    // Scrollable Cards
+    .child(
+      v_flex()
+        .id("dash-scroll")
+        .flex_1()
+        .min_h(0)
+        .gap(10)
+        .overflow_y_scrollbar()
+        .pr(2)
+        // 1) ANTIGRAVITY LIVE QUOTA CARD
+        .child(
+          neoCard(t, { borderColor: t.accent, pad: 11, gap: 8 })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(icon("gauge", 14, t.accent))
+                    .child(div().text_size(11).font_bold().text_color(t.foreground).child("ANTIGRAVITY QUOTA"))
+                )
+                .child(
+                  neoBadge(
+                    q.loading ? "SYNC..." : q.updatedAt ? shortTime(q.updatedAt) : "LIVE",
+                    t.raised,
+                    q.loading ? t.working : t.muted,
+                    { border: t.border, h: 17, px: 5, size: 8.5 }
+                  )
+                )
+            )
+            .when(buckets.length === 0, (el) =>
+              el.child(
+                div()
+                  .text_size(10.5)
+                  .text_color(q.error ? t.unknown : t.dim)
+                  .child(q.error ? `Error: ${q.error}` : q.loading ? "Fetching quota from agy usage..." : "Click refresh to fetch live quota.")
+              )
+            )
+            .children(
+              buckets.map((b) => {
+                const pct = b.pct ?? 0;
+                const col = quotaColor(pct, t);
+                const label = b.window === "weekly" ? "Weekly Limit" : b.window === "5h" ? "5-Hour Limit" : b.name;
+                return v_flex()
+                  .gap(4)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .justify_between()
+                      .child(div().text_size(10.5).font_semibold().text_color(t.muted).child(label))
+                      .child(
+                        h_flex()
+                          .items_center()
+                          .gap(6)
+                          .child(div().text_size(9.5).text_color(t.dim).child(formatResetCountdown(b.resetTime)))
+                          .child(div().text_size(12.5).font_bold().text_color(col).child(`${pct.toFixed(pct % 1 === 0 ? 0 : 1)}%`))
+                      )
+                  )
+                  .child(neoBar(pct, col, t, 10));
+              })
+            )
+            .when(Boolean(q.groupName) && buckets.length > 0, (el) =>
+              el.child(div().text_size(9.5).text_color(t.dim).truncate().child(q.groupDesc || q.groupName))
+            )
+        )
+        // 2) WORKERS ROSTER & AUTO-ASSIGN
+        .child(
+          neoCard(t, { pad: 11, gap: 7 })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(icon("workers", 13, t.working))
+                    .child(div().text_size(11).font_bold().text_color(t.foreground).child(`WORKERS (${configuredCount})`))
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .child(
+                      neoButton("dash-add-worker", "+ Add", t, {
+                        h: 22,
+                        px: 7,
+                        size: 9.5,
+                        onClick: () => openOverlay({ mod: "imdo-harness", kind: "dialog", width: 380, height: 300, props: { role: "dialog", kind: "add_worker" } }),
+                      })
+                    )
+                )
+            )
+            .children(
+              merged.slice(0, 6).map((w) => {
+                const sm = statusMeta(w.status, t);
+                return h_flex()
+                  .id(`dash-w-${w.id}`)
+                  .px(7)
+                  .py(5)
+                  .rounded(8)
+                  .bg(t.canvas)
+                  .border_1()
+                  .border_color(t.border)
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click(() => focusWorkerTerminal(w))
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .min_w_0()
+                      .flex_1()
+                      .child(div().size(8).rounded_full().flex_none().bg(w.color || sm.color))
+                      .child(
+                        v_flex()
+                          .min_w_0()
+                          .child(div().text_size(11).font_bold().text_color(t.foreground).truncate().child(w.name))
+                          .child(div().text_size(9.5).text_color(t.dim).truncate().child(w.liveTitle || w.label))
+                      )
+                  )
+                  .child(neoBadge(sm.label, sm.color, sm.ink, { h: 16, px: 4, size: 8 }));
+              })
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .pt(2)
+                .child(
+                  neoButton("dash-auto-assign", "AUTO-ASSIGN TASKS", t, {
+                    solid: true,
+                    bg: t.working,
+                    fg: "#0b0c12",
+                    icon: "bolt",
+                    h: 28,
+                    size: 10,
+                    onClick: () => autoDispatchTasks(snapshot, merged),
+                  }).flex_1()
+                )
+                .child(
+                  neoButton("dash-open-flow", "FLOW", t, {
+                    icon: "flow",
+                    h: 28,
+                    px: 9,
+                    size: 10,
+                    onClick: () => switchCenterView("flow-view"),
+                  })
+                )
+            )
+        )
+        // 3) PENDING TASKS QUEUE
+        .child(
+          neoCard(t, { pad: 11, gap: 7 })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(icon("kanban", 13, t.blocked))
+                    .child(div().text_size(11).font_bold().text_color(t.foreground).child(`PENDING TASKS (${pendingTasks.length})`))
+                )
+                .child(
+                  neoButton("dash-open-kanban", "Board", t, {
+                    h: 22,
+                    px: 7,
+                    size: 9.5,
+                    onClick: () => switchCenterView("kanban-view"),
+                  })
+                )
+            )
+            .when(tasks.length > 0, (el) => {
+              const pct = Math.round((completedTasks.length / tasks.length) * 100);
+              return el.child(
+                v_flex()
+                  .gap(3)
+                  .child(
+                    h_flex()
+                      .justify_between()
+                      .child(div().text_size(9.5).text_color(t.muted).child(`${completedTasks.length}/${tasks.length} completed`))
+                      .child(div().text_size(9.5).font_bold().text_color(t.done).child(`${pct}%`))
+                  )
+                  .child(neoBar(pct, t.done, t, 7))
+              );
+            })
+            .when(pendingTasks.length === 0, (el) =>
+              el.child(div().text_size(10.5).text_color(t.dim).child("No active tasks in docs/improvements/. Run /improvements after choosing options."))
+            )
+            .children(
+              pendingTasks.slice(0, 5).map((tk) => {
+                const sm = statusMeta(tk.status, t);
+                const worker = merged.find((w) => !w.unmanaged && w.track === tk.track) ?? merged[0];
+                return h_flex()
+                  .px(7)
+                  .py(5)
+                  .rounded(8)
+                  .bg(t.canvas)
+                  .border_1()
+                  .border_color(t.border)
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .min_w_0()
+                      .flex_1()
+                      .child(neoBadge(tk.id, sm.color, sm.ink, { h: 16, px: 4, size: 8.5 }))
+                      .child(div().text_size(10.5).text_color(t.foreground).truncate().child(tk.title))
+                  )
+                  .child(
+                    neoButton(`dash-run-${tk.id}`, "", t, {
+                      icon: "play",
+                      iconSize: 10,
+                      h: 22,
+                      px: 6,
+                      tooltip: worker ? `Assign to ${worker.name}` : "Run task",
+                      onClick: () => worker && sendTaskToWorker(worker, tk, snapshot),
+                    })
+                  );
+              })
+            )
+        )
+        // 4) NOTES NEEDING DISCUSSION
+        .child(
+          neoCard(t, { pad: 11, gap: 7, borderColor: awaitingDiscs.length > 0 ? t.blocked : t.border })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(icon("notes", 13, t.blocked))
+                    .child(div().text_size(11).font_bold().text_color(t.foreground).child(`NOTES & DISCUSS (${activeNotes.length + awaitingDiscs.length})`))
+                )
+                .child(
+                  neoButton("dash-add-note", "+ Note", t, {
+                    h: 22,
+                    px: 7,
+                    size: 9.5,
+                    onClick: () => openOverlay({ mod: "imdo-harness", kind: "dialog", width: 420, height: 300, props: { role: "dialog", kind: "add_note" } }),
+                  })
+                )
+            )
+            .when(activeNotes.length === 0 && awaitingDiscs.length === 0 && decidedDiscs.length === 0, (el) =>
+              el.child(div().text_size(10.5).text_color(t.dim).child("Drop raw notes here, process with /discuss, and pick A/B/C options."))
+            )
+            .children(
+              awaitingDiscs.slice(0, 3).map((d) =>
+                h_flex()
+                  .id(`dash-disc-${d.id}`)
+                  .px(7)
+                  .py(5)
+                  .rounded(8)
+                  .bg("#2a240e")
+                  .border_1()
+                  .border_color(t.blocked)
+                  .items_center()
+                  .justify_between()
+                  .cursor_pointer()
+                  .on_click(() => switchCenterView("discuss-view"))
+                  .child(div().text_size(10.5).font_bold().text_color(t.blocked).truncate().child(`${d.id}: ${d.topic}`))
+                  .child(neoBadge("PICK", t.blocked, "#0b0c12", { h: 16, px: 5, size: 8 }))
+              )
+            )
+            .children(
+              activeNotes.slice(0, 3).map((n) =>
+                h_flex()
+                  .id(`dash-note-${n.id}`)
+                  .px(7)
+                  .py(5)
+                  .rounded(8)
+                  .bg(t.canvas)
+                  .border_1()
+                  .border_color(t.border)
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .cursor_pointer()
+                  .on_click(() => switchCenterView("discuss-view"))
+                  .child(div().text_size(10.5).text_color(t.foreground).truncate().child(`${n.id}: ${n.title}`))
+                  .child(neoBadge(n.status.toUpperCase(), n.status === "discussing" ? t.blocked : t.accent, "#0b0c12", { h: 16, px: 4, size: 8 }))
+              )
+            )
+            .child(
+              neoButton("dash-open-discuss", "OPEN NOTES & OPTIONS", t, {
+                h: 26,
+                size: 10,
+                onClick: () => switchCenterView("discuss-view"),
+              })
+            )
+        )
+        // 5) DEPLOYER / RELEASE CONTROL
+        .child(
+          neoCard(t, { pad: 11, gap: 8, borderColor: allTasksDone ? t.done : t.border })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .child(icon("rocket", 13, t.done))
+                    .child(div().text_size(11).font_bold().text_color(t.foreground).child("DEPLOYER"))
+                )
+                .child(neoBadge(curVersion, t.done, "#0b0c12", { h: 18, px: 6, size: 9.5 }))
+            )
+            .child(
+              div()
+                .text_size(10)
+                .text_color(allTasksDone ? t.done : t.muted)
+                .child(allTasksDone ? "All tasks completed — ready to ship!" : "Sora · Deployer waits for Track C completion before publishing.")
+            )
+            .child(
+              h_flex()
+                .gap(5)
+                .child(
+                  neoButton("dep-prep", "/release", t, {
+                    h: 27,
+                    size: 9.5,
+                    onClick: () => triggerDeploy("prepare", snapshot, merged),
+                  }).flex_1()
+                )
+                .child(
+                  neoButton("dep-minor", "MINOR +1", t, {
+                    solid: true,
+                    bg: t.done,
+                    fg: "#0b0c12",
+                    h: 27,
+                    size: 9.5,
+                    onClick: () => triggerDeploy("minor", snapshot, merged),
+                  }).flex_1()
+                )
+                .child(
+                  neoButton("dep-major", "MAJOR", t, {
+                    solid: true,
+                    bg: t.unknown,
+                    fg: "#0b0c12",
+                    h: 27,
+                    size: 9.5,
+                    onClick: () => triggerDeploy("major", snapshot, merged),
+                  })
+                )
+            )
+        )
+    );
+}

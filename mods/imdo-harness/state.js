@@ -1,0 +1,456 @@
+import { readTextFile, writeTextFile, exec, spaces, focused, agents, panes, terminals, appHome, home, shared, setShared, checking } from "herdr";
+
+export const REV_KEY = "imdo.rev";
+export const SELECTED_NODE_KEY = "imdo.selectedNode";
+export const SELECTED_DISC_KEY = "imdo.selectedDiscussion";
+export const ACTIVE_VIEW_KEY = "imdo.activeView";
+
+export function bumpRev() {
+  const cur = Number(shared(REV_KEY) ?? 0);
+  setShared(REV_KEY, cur + 1);
+}
+
+export function defaultWorkers() {
+  return [
+    { id: "w-analyst", name: "Vex", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#a78bfa" },
+    { id: "w-fe-1", name: "Kael", role: "worker", track: "A", label: "Frontend Architect", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#22d3ee" },
+    { id: "w-be-1", name: "Nora", role: "worker", track: "B", label: "Backend Engineer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#facc15" },
+    { id: "w-verify-1", name: "Raka", role: "verifier", track: "C", label: "Lead Verifier", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#fb7185" },
+    { id: "w-deployer", name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#a3e635" },
+  ];
+}
+
+export function defaultNotes() {
+  return {
+    version: 1,
+    notes: [],
+  };
+}
+
+export function defaultDiscussions() {
+  return {
+    version: 1,
+    discussions: [],
+  };
+}
+
+export function defaultState() {
+  return {
+    version: 1,
+    current_version: "v0.1.0",
+    pipeline: {
+      raw_note: "idle",
+      discuss: "idle",
+      options: "idle",
+      planner: "idle",
+      track_a: "idle",
+      track_b: "idle",
+      track_c: "idle",
+      deployer: "idle",
+    },
+    events: [],
+    releases: [],
+  };
+}
+
+/** Picks the active local project directory from focused pane, space, or home. */
+export function resolveProjectDir() {
+  const f = focused();
+  const spList = spaces();
+  const activeSpace = spList.find((s) => s.active) ?? spList[0] ?? null;
+  const pn = panes();
+  const focusedPane = f?.pane ? pn.find((p) => p.pane === f.pane) : null;
+  const cwd = focusedPane?.cwd || activeSpace?.folder || "";
+  if (activeSpace?.machine) {
+    // Store local harness files under appHome data keyed by machine/space when remote.
+    const slug = `${activeSpace.machine}-${activeSpace.name || "space"}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+    return { dir: `${appHome()}/data/imdo/${slug}`, remote: true, machine: activeSpace.machine, projectName: activeSpace.name || activeSpace.machine };
+  }
+  const cleanDir = cwd && cwd !== home() ? cwd : `${appHome()}/data/imdo/global`;
+  const parts = cleanDir.split("/").filter(Boolean);
+  const projectName = activeSpace?.name || parts[parts.length - 1] || "workspace";
+  return { dir: cleanDir, remote: false, machine: null, projectName, spaceId: activeSpace?.id ?? null };
+}
+
+function imdoBase(info) {
+  return info.remote ? info.dir : `${info.dir}/.imdo`;
+}
+
+async function readJsonSafe(path, fallback) {
+  try {
+    const raw = await readTextFile(path);
+    if (!raw) return { data: fallback, raw: null };
+    const parsed = JSON.parse(raw);
+    return { data: parsed, raw };
+  } catch {
+    return { data: fallback, raw: null };
+  }
+}
+
+async function ensureDir(dir) {
+  if (checking()) return;
+  try {
+    await exec("mkdir", ["-p", dir], { timeout: 5000 });
+  } catch {
+    // ignore mkdir errors during fallback
+  }
+}
+
+export async function writeImdoJson(fileName, data, info = resolveProjectDir()) {
+  if (checking()) return false;
+  const base = imdoBase(info);
+  await ensureDir(base);
+  const path = `${base}/${fileName}`;
+  const text = JSON.stringify(data, null, 2) + "\n";
+  try {
+    const prev = await readTextFile(path);
+    await writeTextFile(path, text, prev ?? null);
+    bumpRev();
+    return true;
+  } catch {
+    try {
+      const prev = await readTextFile(path);
+      await writeTextFile(path, text, prev ?? null);
+      bumpRev();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function parseTaskStatus(text) {
+  if (/COMPLETED|SELESAI/i.test(text)) return "completed";
+  if (/IN[_\s-]*PROGRESS/i.test(text)) return "in_progress";
+  return "pending";
+}
+
+function parseTaskFile(path, fileName, content, locksSet, folder) {
+  const matchId = fileName.match(/^([ABC]\d+)-task-(.+)\.md$/i);
+  if (!matchId) return null;
+  const id = matchId[1].toUpperCase();
+  const track = id[0];
+  const slugTitle = matchId[2].replace(/-/g, " ");
+  const titleMatch = content.match(/^#\s+(?:Task\s+[A-Z0-9]+[:\s-]*)?(.+)$/m);
+  const title = (titleMatch?.[1] ?? slugTitle).replace(/^[A-Z]\d+\s*[-:]\s*/i, "").trim();
+  const statusLine = content.match(/(?:\*\*Status\*\*|Status)\s*[:|]\s*(.+)/i)?.[1] ?? "";
+  let status = parseTaskStatus(statusLine || content.slice(0, 600));
+  if (locksSet.has(id)) status = "in_progress";
+  const assignee = content.match(/(?:\*\*Assignee\*\*|Assignee)\s*[:|]\s*([^\n|]+)/i)?.[1]?.trim() ?? (track === "A" ? "Frontend Architect" : track === "B" ? "Backend Engineer" : "Lead Verifier");
+  return { id, track, title, status, assignee, path, fileName, folder, locked: locksSet.has(id) };
+}
+
+/** Scans docs/improvements/ in the project directory for real tasks & trackers. */
+async function scanTasks(info) {
+  if (info.remote || checking()) return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+  const script = `
+    DIR="$1"
+    GITV=""
+    if [ -d "$DIR/.git" ]; then
+      GITV=$(git -C "$DIR" describe --tags --abbrev=0 2>/dev/null || true)
+    fi
+    IMP=""
+    if [ -d "$DIR/docs/improvements" ]; then
+      IMP=$(ls -1d "$DIR/docs/improvements"/*_improvements 2>/dev/null | sort | tail -n 1 || true)
+    fi
+    echo "GITV::$GITV"
+    echo "IMP::$IMP"
+    if [ -n "$IMP" ] && [ -d "$IMP/tasks" ]; then
+      if [ -d "$IMP/tasks/.locks" ]; then
+        for l in "$IMP/tasks/.locks"/*.lock; do
+          [ -f "$l" ] && echo "LOCK::$(basename "$l" .lock)"
+        done
+      fi
+      for t in "$IMP/tasks"/[ABC][0-9]*-task-*.md; do
+        [ -f "$t" ] && echo "TASK::$t"
+      done
+      for m in "$IMP/tasks"/00-master-tracker-*.md; do
+        [ -f "$m" ] && echo "TRACKER::$m"
+      done
+    fi
+  `;
+  try {
+    const res = await exec("bash", ["-c", script, "_", info.dir], { timeout: 6000 });
+    const lines = (res.stdout ?? "").split("\n").filter(Boolean);
+    let gitVersion = null;
+    let activeFolder = null;
+    const locks = new Set();
+    const taskPaths = [];
+    const trackers = [];
+    for (const ln of lines) {
+      if (ln.startsWith("GITV::")) gitVersion = ln.slice(6).trim() || null;
+      else if (ln.startsWith("IMP::")) activeFolder = ln.slice(5).trim() || null;
+      else if (ln.startsWith("LOCK::")) locks.add(ln.slice(6).trim().toUpperCase());
+      else if (ln.startsWith("TASK::")) taskPaths.push(ln.slice(6).trim());
+      else if (ln.startsWith("TRACKER::")) trackers.push(ln.slice(9).trim());
+    }
+    const tasks = [];
+    for (const tp of taskPaths) {
+      const raw = await readTextFile(tp);
+      const fn = tp.split("/").pop() ?? tp;
+      if (raw) {
+        const parsed = parseTaskFile(tp, fn, raw, locks, activeFolder);
+        if (parsed) tasks.push(parsed);
+      }
+    }
+    tasks.sort((a, b) => {
+      if (a.track !== b.track) return a.track.localeCompare(b.track);
+      const na = parseInt(a.id.slice(1), 10) || 0;
+      const nb = parseInt(b.id.slice(1), 10) || 0;
+      return na - nb;
+    });
+    return { tasks, activeFolder, trackers, gitVersion };
+  } catch {
+    return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+  }
+}
+
+/** Loads complete harness snapshot from disk & merges live Herdr sessions. */
+export async function loadSnapshot() {
+  const info = resolveProjectDir();
+  const base = imdoBase(info);
+  const [notesRes, discRes, workersRes, stateRes, scanned] = await Promise.all([
+    readJsonSafe(`${base}/notes.json`, defaultNotes()),
+    readJsonSafe(`${base}/discussions.json`, defaultDiscussions()),
+    readJsonSafe(`${base}/workers.json`, { version: 1, workers: defaultWorkers() }),
+    readJsonSafe(`${base}/state.json`, defaultState()),
+    scanTasks(info),
+  ]);
+
+  const notes = Array.isArray(notesRes.data?.notes) ? notesRes.data.notes : [];
+  const discussions = Array.isArray(discRes.data?.discussions) ? discRes.data.discussions : [];
+  const rawWorkers = Array.isArray(workersRes.data?.workers) && workersRes.data.workers.length > 0
+    ? workersRes.data.workers
+    : defaultWorkers();
+  const state = { ...defaultState(), ...(stateRes.data ?? {}) };
+  if (scanned.gitVersion) state.current_version = scanned.gitVersion;
+
+  return {
+    info,
+    base,
+    notes,
+    discussions,
+    workers: rawWorkers,
+    state,
+    tasks: scanned.tasks,
+    activeFolder: scanned.activeFolder,
+    trackers: scanned.trackers,
+    loadedAt: Date.now(),
+  };
+}
+
+/** Merges configured workers with live Herdr agent/terminal sessions. */
+export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
+  const liveAgents = agents();
+  const liveTerminals = terminals();
+  const livePanes = panes();
+  const matchedTerminals = new Set();
+
+  const merged = configuredWorkers.map((w) => {
+    const nameLower = (w.name ?? "").toLowerCase();
+    // Match by explicit terminal, herdr.worker label, tab_name, or pane_name.
+    const matchedAgent = liveAgents.find((a) => {
+      if (w.terminal && a.address === w.terminal) return true;
+      const tabL = (a.tab_name ?? "").toLowerCase();
+      const paneL = (a.pane_name ?? "").toLowerCase();
+      const titleL = (a.title ?? "").toLowerCase();
+      if (nameLower && (tabL.includes(nameLower) || paneL.includes(nameLower) || titleL.includes(nameLower))) return true;
+      return false;
+    });
+    const matchedTerm = !matchedAgent
+      ? liveTerminals.find((tr) => {
+          const lbl = tr.labels?.["herdr.worker"] ?? "";
+          return (w.terminal && tr.address === w.terminal) || (lbl && lbl.toLowerCase() === nameLower);
+        })
+      : null;
+
+    const assignedTask = tasks.find((tk) => tk.id === w.current_task) ??
+      (w.track && ["A", "B", "C"].includes(w.track)
+        ? tasks.find((tk) => tk.track === w.track && tk.status === "in_progress")
+        : null);
+
+    let status = w.status ?? "idle";
+    let terminal = w.terminal ?? null;
+    let pane = null;
+    let liveTitle = w.current_title ?? null;
+
+    if (matchedAgent) {
+      matchedTerminals.add(matchedAgent.address);
+      status = matchedAgent.status ?? "idle";
+      terminal = matchedAgent.address;
+      pane = matchedAgent.pane;
+      liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedAgent.title || w.current_title || matchedAgent.program?.name || "Active session");
+    } else if (matchedTerm) {
+      matchedTerminals.add(matchedTerm.address);
+      status = matchedTerm.status ?? "idle";
+      terminal = matchedTerm.address;
+      const p = livePanes.find((pn) => pn.terminal === matchedTerm.address);
+      pane = p?.pane ?? null;
+      liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedTerm.title || w.current_title || "Active terminal");
+    } else if (assignedTask) {
+      status = assignedTask.status === "in_progress" ? "working" : status;
+      liveTitle = `${assignedTask.id} · ${assignedTask.title}`;
+    }
+
+    return {
+      ...w,
+      status,
+      terminal,
+      pane,
+      liveTitle,
+      app: matchedAgent?.program?.name ?? matchedAgent?.app ?? "agy",
+      focused: Boolean(matchedAgent?.focused),
+      pinned: Boolean(matchedAgent?.pinned),
+      unmanaged: false,
+    };
+  });
+
+  // Also surface active live Herdr agent sessions not yet bound to a named worker!
+  for (const a of liveAgents) {
+    if (matchedTerminals.has(a.address)) continue;
+    const tabIsNum = /^\d+$/.test(String(a.tab_name ?? "").trim());
+    const displayName = a.pane_name || (!tabIsNum && a.tab_name ? a.tab_name : (a.program?.name || a.app || a.address));
+    const displaySub = `${a.space_name || "workspace"} · ${a.address}`;
+    merged.push({
+      id: `live-${a.address}`,
+      name: displayName,
+      role: "session",
+      track: "live",
+      label: displaySub,
+      status: a.status ?? "idle",
+      terminal: a.address,
+      pane: a.pane,
+      liveTitle: a.title || a.program?.name || "Active agent session",
+      app: a.program?.name ?? a.app ?? "agent",
+      color: "#60a5fa",
+      focused: Boolean(a.focused),
+      pinned: Boolean(a.pinned),
+      unmanaged: true,
+    });
+  }
+
+  return merged;
+}
+
+/** Derives n8n-style pipeline node statuses dynamically from live snapshot + workers. */
+export function computePipelineNodes(snapshot, mergedWorkers) {
+  const notes = snapshot?.notes ?? [];
+  const discs = snapshot?.discussions ?? [];
+  const tasks = snapshot?.tasks ?? [];
+  const statePipe = snapshot?.state?.pipeline ?? {};
+
+  const rawNotes = notes.filter((n) => n.status === "raw");
+  const discussingNotes = notes.filter((n) => n.status === "discussing");
+  const awaitingDiscs = discs.filter((d) => d.status === "awaiting_user");
+  const decidedDiscs = discs.filter((d) => d.status === "decided");
+
+  const tA = tasks.filter((t) => t.track === "A");
+  const tB = tasks.filter((t) => t.track === "B");
+  const tC = tasks.filter((t) => t.track === "C");
+  const trackStatus = (list, fallback) => {
+    if (list.length === 0) return fallback ?? "idle";
+    if (list.some((x) => x.status === "in_progress")) return "working";
+    if (list.every((x) => x.status === "completed")) return "done";
+    return "pending";
+  };
+
+  const trackADone = tA.filter((t) => t.status === "completed").length;
+  const trackBDone = tB.filter((t) => t.status === "completed").length;
+  const trackCDone = tC.filter((t) => t.status === "completed").length;
+
+  const analystW = mergedWorkers.find((w) => w.role === "analyst");
+  const feW = mergedWorkers.find((w) => w.track === "A");
+  const beW = mergedWorkers.find((w) => w.track === "B");
+  const verW = mergedWorkers.find((w) => w.track === "C");
+  const depW = mergedWorkers.find((w) => w.role === "deployer");
+
+  const allDone = tasks.length > 0 && tasks.every((t) => t.status === "completed");
+
+  return [
+    {
+      id: "raw_note",
+      title: "Raw Notes",
+      subtitle: "/notes inbox",
+      worker: "User",
+      status: rawNotes.length > 0 ? "pending" : notes.length > 0 ? "done" : "idle",
+      metric: `${rawNotes.length} raw / ${notes.length} all`,
+      col: 0, row: 1,
+      color: "#a78bfa",
+    },
+    {
+      id: "discuss",
+      title: "System Analyst",
+      subtitle: "/discuss",
+      worker: analystW?.name ?? "Vex",
+      terminal: analystW?.terminal ?? null,
+      status: analystW?.status === "working" ? "working" : (discussingNotes.length > 0 || awaitingDiscs.length > 0) ? "blocked" : discs.length > 0 ? "done" : "idle",
+      metric: `${discs.length} topics`,
+      col: 1, row: 1,
+      color: "#a78bfa",
+    },
+    {
+      id: "options",
+      title: "User Options",
+      subtitle: "A / B / C Picker",
+      worker: "You",
+      status: awaitingDiscs.length > 0 ? "blocked" : decidedDiscs.length > 0 ? "done" : statePipe.options ?? "idle",
+      metric: awaitingDiscs.length > 0 ? `${awaitingDiscs.length} waiting` : `${decidedDiscs.length} ready`,
+      col: 2, row: 1,
+      color: "#facc15",
+    },
+    {
+      id: "planner",
+      title: "PRD Planner",
+      subtitle: "/improvements",
+      worker: analystW?.name ?? "Vex",
+      status: decidedDiscs.length > 0 ? "pending" : tasks.length > 0 ? "done" : statePipe.planner ?? "idle",
+      metric: `${tasks.length} tasks`,
+      col: 3, row: 1,
+      color: "#c084fc",
+    },
+    {
+      id: "track_a",
+      title: "Frontend (A)",
+      subtitle: "Track A · /do",
+      worker: feW?.name ?? "Kael",
+      terminal: feW?.terminal ?? null,
+      status: feW?.status === "working" ? "working" : trackStatus(tA, statePipe.track_a),
+      metric: `${trackADone}/${tA.length} done`,
+      col: 4, row: 0,
+      color: "#22d3ee",
+    },
+    {
+      id: "track_b",
+      title: "Backend (B)",
+      subtitle: "Track B · /do",
+      worker: beW?.name ?? "Nora",
+      terminal: beW?.terminal ?? null,
+      status: beW?.status === "working" ? "working" : trackStatus(tB, statePipe.track_b),
+      metric: `${trackBDone}/${tB.length} done`,
+      col: 4, row: 2,
+      color: "#facc15",
+    },
+    {
+      id: "track_c",
+      title: "Verifier (C)",
+      subtitle: "E2E & Cleanup",
+      worker: verW?.name ?? "Raka",
+      terminal: verW?.terminal ?? null,
+      status: verW?.status === "working" ? "working" : trackStatus(tC, statePipe.track_c),
+      metric: `${trackCDone}/${tC.length} done`,
+      col: 5, row: 1,
+      color: "#fb7185",
+    },
+    {
+      id: "deployer",
+      title: "Deployer",
+      subtitle: "/release-publish",
+      worker: depW?.name ?? "Sora",
+      terminal: depW?.terminal ?? null,
+      status: depW?.status === "working" ? "working" : allDone ? "pending" : (snapshot?.state?.releases?.length > 0 ? "done" : "idle"),
+      metric: snapshot?.state?.current_version ?? "v0.1.0",
+      col: 6, row: 1,
+      color: "#a3e635",
+    },
+  ];
+}

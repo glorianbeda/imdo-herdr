@@ -1,0 +1,204 @@
+import { run, hc, notify, setShared } from "herdr";
+import { writeImdoJson, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
+
+function nextId(items, prefix) {
+  let max = 0;
+  for (const it of items ?? []) {
+    const m = String(it?.id ?? "").match(new RegExp(`^${prefix}(\\d+)$`, "i"));
+    if (m) max = Math.max(max, parseInt(m[1], 10));
+  }
+  return `${prefix}${String(max + 1).padStart(2, "0")}`;
+}
+
+export function switchCenterView(viewId) {
+  setShared(ACTIVE_VIEW_KEY, viewId);
+  run("layout.select", { stack: "center-stack", child: viewId });
+}
+
+export function focusWorkerTerminal(worker) {
+  if (!worker) return;
+  switchCenterView("terminal-view");
+  if (worker.terminal) {
+    run("agent.focus", { terminal: worker.terminal });
+  } else if (worker.pane) {
+    run("pane.focus", { pane: worker.pane });
+  }
+}
+
+export async function spawnWorkerSession(worker, taskPrompt, snapshot) {
+  const folder = snapshot?.info?.remote ? undefined : snapshot?.info?.dir;
+  const tabName = `${worker.name} · ${worker.track || worker.role}`;
+  const argv = Array.isArray(worker.command) && worker.command.length > 0 ? worker.command : ["agy"];
+  run("tab.new", {
+    name: tabName,
+    folder,
+    argv,
+    task: taskPrompt || undefined,
+    focus: true,
+  });
+  switchCenterView("terminal-view");
+  notify({
+    title: `Dispatched to ${worker.name}`,
+    body: taskPrompt ? taskPrompt.slice(0, 80) : `Started ${worker.label || worker.role}`,
+    level: "info",
+    timeout: 3000,
+  });
+}
+
+export async function sendTaskToWorker(worker, task, snapshot) {
+  const prompt = `/do ${task.id} — Worker: ${worker.name} (${worker.label}). Read ${task.path} and execute strictly within Track ${task.track} boundaries.`;
+  // Persist worker assignment
+  const workers = (snapshot.workers ?? []).map((w) =>
+    w.id === worker.id
+      ? { ...w, status: "working", current_task: task.id, current_title: task.title }
+      : w
+  );
+  await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+  const events = [
+    { at: new Date().toISOString(), worker: worker.name, node: `track_${task.track.toLowerCase()}`, task: task.id, status: "working", message: `Assigned ${task.id}: ${task.title}` },
+    ...(snapshot.state?.events ?? []).slice(0, 29),
+  ];
+  await writeImdoJson("state.json", { ...snapshot.state, events }, snapshot.info);
+
+  if (worker.terminal) {
+    try {
+      await hc(["send", worker.terminal, prompt]);
+      focusWorkerTerminal(worker);
+      notify({ title: `Sent ${task.id} to ${worker.name}`, body: task.title, level: "success", timeout: 2500 });
+      return;
+    } catch {
+      // fall through to spawn new session
+    }
+  }
+  await spawnWorkerSession(worker, prompt, snapshot);
+}
+
+export async function autoDispatchTasks(snapshot, mergedWorkers) {
+  const pending = (snapshot.tasks ?? []).filter((t) => t.status === "pending");
+  if (pending.length === 0) {
+    notify({ title: "No pending tasks", body: "Semua task sudah dikerjakan atau buat /improvements baru.", level: "info", timeout: 3000 });
+    return 0;
+  }
+  let dispatched = 0;
+  const used = new Set();
+  for (const task of pending) {
+    const candidate = mergedWorkers.find(
+      (w) => !w.unmanaged && !used.has(w.id) && w.status !== "working" && (w.track === task.track || (task.track === "C" && w.role === "verifier"))
+    );
+    if (!candidate) continue;
+    used.add(candidate.id);
+    await sendTaskToWorker(candidate, task, snapshot);
+    dispatched += 1;
+    if (dispatched >= 2) break; // Respect dual-track batching
+  }
+  if (dispatched === 0) {
+    notify({ title: "No idle matching worker", body: "Tambah worker baru atau tunggu worker aktif selesai.", level: "warning", timeout: 3200 });
+  }
+  return dispatched;
+}
+
+export async function addRawNote({ title, body, priority = "med" }, snapshot) {
+  const notes = snapshot.notes ?? [];
+  const id = nextId(notes, "N");
+  const now = new Date().toISOString();
+  const next = {
+    id,
+    title: title.trim() || body.trim().slice(0, 60),
+    body: body.trim() || title.trim(),
+    priority,
+    tags: [],
+    status: "raw",
+    discussion_id: null,
+    topic_slug: null,
+    created_at: now,
+    updated_at: now,
+  };
+  await writeImdoJson("notes.json", { version: 1, notes: [next, ...notes] }, snapshot.info);
+  notify({ title: `Note ${id} saved`, body: next.title, level: "success", timeout: 2200 });
+  return next;
+}
+
+export async function deleteNote(noteId, snapshot) {
+  const notes = (snapshot.notes ?? []).filter((n) => n.id !== noteId);
+  await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+}
+
+export async function selectDiscussionOption(discId, questionId, optionKey, snapshot) {
+  const discussions = (snapshot.discussions ?? []).map((d) => {
+    if (d.id !== discId) return d;
+    const questions = (d.questions ?? []).map((q) =>
+      q.id === questionId ? { ...q, selected: optionKey } : q
+    );
+    const allChosen = questions.length > 0 && questions.every((q) => Boolean(q.selected));
+    return {
+      ...d,
+      questions,
+      status: allChosen ? "decided" : "awaiting_user",
+      updated_at: new Date().toISOString(),
+    };
+  });
+  await writeImdoJson("discussions.json", { version: 1, discussions }, snapshot.info);
+
+  const updatedDisc = discussions.find((d) => d.id === discId);
+  if (updatedDisc?.status === "decided" && updatedDisc.note_id) {
+    const notes = (snapshot.notes ?? []).map((n) =>
+      n.id === updatedDisc.note_id ? { ...n, status: "decided", updated_at: new Date().toISOString() } : n
+    );
+    await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+    notify({ title: `${discId} decided!`, body: "Semua opsi dipilih — siap /improvements.", level: "success", timeout: 2600 });
+  }
+}
+
+export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
+  const analyst = mergedWorkers.find((w) => w.role === "analyst") ?? { name: "Vex", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] };
+  const notes = (snapshot.notes ?? []).map((n) =>
+    n.id === note.id ? { ...n, status: "discussing", updated_at: new Date().toISOString() } : n
+  );
+  await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+  const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}. Simpan pertanyaan opsi jawaban A/B/C terstruktur ke .imdo/discussions.json agar user bisa memilih di Herdr Harness.`;
+  await spawnWorkerSession(analyst, prompt, snapshot);
+}
+
+export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWorkers) {
+  const analyst = mergedWorkers.find((w) => w.role === "analyst") ?? { name: "Vex", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] };
+  const summaryChoices = (disc.questions ?? []).map((q) => `${q.id}=${q.selected || "recommended"}`).join(", ");
+  const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan user: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C.`;
+  setShared(SELECTED_DISC_KEY, disc.id);
+  await spawnWorkerSession(analyst, prompt, snapshot);
+}
+
+export async function triggerDeploy(mode, snapshot, mergedWorkers) {
+  const deployer = mergedWorkers.find((w) => w.role === "deployer") ?? { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] };
+  const cmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
+  const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, update CHANGELOG.md, bersihkan docs/improvements/ (JANGAN hapus .imdo/notes.json aktif), sinkronkan versi ke .imdo/state.json.`;
+  await spawnWorkerSession(deployer, prompt, snapshot);
+}
+
+export async function addWorker(workerSpec, snapshot) {
+  const workers = snapshot.workers ?? [];
+  const track = workerSpec.track ?? "A";
+  const roleColors = { A: "#22d3ee", B: "#facc15", C: "#fb7185", discuss: "#a78bfa", deploy: "#a3e635" };
+  const roleLabels = { A: "Frontend Architect", B: "Backend Engineer", C: "Lead Verifier", discuss: "Lead Analyst", deploy: "Release Deployer" };
+  const roleNames = { A: "worker", B: "worker", C: "verifier", discuss: "analyst", deploy: "deployer" };
+  const next = {
+    id: `w-${Date.now().toString(36)}`,
+    name: workerSpec.name.trim(),
+    role: roleNames[track] ?? "worker",
+    track,
+    label: workerSpec.label?.trim() || roleLabels[track] || "Worker",
+    command: ["agy"],
+    status: "idle",
+    current_task: null,
+    current_title: null,
+    terminal: null,
+    color: roleColors[track] ?? "#a78bfa",
+  };
+  await writeImdoJson("workers.json", { version: 1, workers: [...workers, next] }, snapshot.info);
+  notify({ title: `Worker ${next.name} added`, body: `${next.label} (Track ${track})`, level: "success", timeout: 2200 });
+  return next;
+}
+
+export async function removeWorker(workerId, snapshot) {
+  const workers = (snapshot.workers ?? []).filter((w) => w.id !== workerId);
+  await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+}
