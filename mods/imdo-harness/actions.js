@@ -1,5 +1,6 @@
 import { run, hc, notify, setShared } from "herdr";
 import { writeImdoJson, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
+import { resolveModelForTrack, shortModelLabel } from "./quota.js";
 
 function nextId(items, prefix) {
   let max = 0;
@@ -25,10 +26,15 @@ export function focusWorkerTerminal(worker) {
   }
 }
 
-export async function spawnWorkerSession(worker, taskPrompt, snapshot) {
+export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}) {
   const folder = snapshot?.info?.remote ? undefined : snapshot?.info?.dir;
   const tabName = `${worker.name} · ${worker.track || worker.role}`;
-  const argv = Array.isArray(worker.command) && worker.command.length > 0 ? worker.command : ["agy"];
+  const baseArgv = Array.isArray(worker.command) && worker.command.length > 0 ? [...worker.command] : ["agy"];
+  const chosenModel = opts.model || resolveModelForTrack(opts.scope || worker.track);
+  const isAgy = baseArgv[0] === "agy" || String(baseArgv[0]).endsWith("/agy");
+  const argv = isAgy && chosenModel && !baseArgv.includes("--model")
+    ? [...baseArgv, "--model", chosenModel]
+    : baseArgv;
   run("tab.new", {
     name: tabName,
     folder,
@@ -38,10 +44,10 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot) {
   });
   switchCenterView("terminal-view");
   notify({
-    title: `Dispatched to ${worker.name}`,
+    title: `Dispatched to ${worker.name} (${shortModelLabel(chosenModel)})`,
     body: taskPrompt ? taskPrompt.slice(0, 80) : `Started ${worker.label || worker.role}`,
     level: "info",
-    timeout: 3000,
+    timeout: 3200,
   });
 }
 
@@ -70,7 +76,7 @@ export async function sendTaskToWorker(worker, task, snapshot) {
       // fall through to spawn new session
     }
   }
-  await spawnWorkerSession(worker, prompt, snapshot);
+  await spawnWorkerSession(worker, prompt, snapshot, { scope: task.track });
 }
 
 export async function autoDispatchTasks(snapshot, mergedWorkers) {
@@ -156,7 +162,7 @@ export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
   );
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
   const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}. Simpan pertanyaan opsi jawaban A/B/C terstruktur ke .imdo/discussions.json agar user bisa memilih di Herdr Harness.`;
-  await spawnWorkerSession(analyst, prompt, snapshot);
+  await spawnWorkerSession(analyst, prompt, snapshot, { scope: "discuss" });
 }
 
 export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWorkers) {
@@ -164,14 +170,14 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
   const summaryChoices = (disc.questions ?? []).map((q) => `${q.id}=${q.selected || "recommended"}`).join(", ");
   const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan user: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C.`;
   setShared(SELECTED_DISC_KEY, disc.id);
-  await spawnWorkerSession(analyst, prompt, snapshot);
+  await spawnWorkerSession(analyst, prompt, snapshot, { scope: "discuss" });
 }
 
 export async function triggerDeploy(mode, snapshot, mergedWorkers) {
   const deployer = mergedWorkers.find((w) => w.role === "deployer") ?? { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] };
   const cmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
   const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, update CHANGELOG.md, bersihkan docs/improvements/ (JANGAN hapus .imdo/notes.json aktif), sinkronkan versi ke .imdo/state.json.`;
-  await spawnWorkerSession(deployer, prompt, snapshot);
+  await spawnWorkerSession(deployer, prompt, snapshot, { scope: "deploy" });
 }
 
 export async function addWorker(workerSpec, snapshot) {

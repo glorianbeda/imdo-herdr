@@ -4,6 +4,7 @@ export const REV_KEY = "imdo.rev";
 export const SELECTED_NODE_KEY = "imdo.selectedNode";
 export const SELECTED_DISC_KEY = "imdo.selectedDiscussion";
 export const ACTIVE_VIEW_KEY = "imdo.activeView";
+export const CUSTOM_DIR_KEY = "imdo.customDir";
 
 export function bumpRev() {
   const cur = Number(shared(REV_KEY) ?? 0);
@@ -53,23 +54,44 @@ export function defaultState() {
   };
 }
 
-/** Picks the active local project directory from focused pane, space, or home. */
+/** Picks the active local project directory from custom override, focused pane, space, or home. */
 export function resolveProjectDir() {
   const f = focused();
   const spList = spaces();
   const activeSpace = spList.find((s) => s.active) ?? spList[0] ?? null;
   const pn = panes();
   const focusedPane = f?.pane ? pn.find((p) => p.pane === f.pane) : null;
+  const customDir = String(shared(CUSTOM_DIR_KEY) ?? "").trim();
+
+  if (customDir) {
+    const parts = customDir.split("/").filter(Boolean);
+    return {
+      dir: customDir,
+      remote: false,
+      machine: activeSpace?.machine ?? null,
+      projectName: parts[parts.length - 1] || customDir,
+      spaceId: activeSpace?.id ?? null,
+      isCustom: true,
+    };
+  }
+
   const cwd = focusedPane?.cwd || activeSpace?.folder || "";
   if (activeSpace?.machine) {
-    // Store local harness files under appHome data keyed by machine/space when remote.
     const slug = `${activeSpace.machine}-${activeSpace.name || "space"}`.replace(/[^a-zA-Z0-9._-]/g, "_");
-    return { dir: `${appHome()}/data/imdo/${slug}`, remote: true, machine: activeSpace.machine, projectName: activeSpace.name || activeSpace.machine };
+    return {
+      dir: `${appHome()}/data/imdo/${slug}`,
+      remote: true,
+      machine: activeSpace.machine,
+      projectName: activeSpace.name || activeSpace.machine,
+      spaceId: activeSpace.id,
+      remoteFolder: cwd || "",
+      isCustom: false,
+    };
   }
   const cleanDir = cwd && cwd !== home() ? cwd : `${appHome()}/data/imdo/global`;
   const parts = cleanDir.split("/").filter(Boolean);
   const projectName = activeSpace?.name || parts[parts.length - 1] || "workspace";
-  return { dir: cleanDir, remote: false, machine: null, projectName, spaceId: activeSpace?.id ?? null };
+  return { dir: cleanDir, remote: false, machine: null, projectName, spaceId: activeSpace?.id ?? null, isCustom: false };
 }
 
 function imdoBase(info) {

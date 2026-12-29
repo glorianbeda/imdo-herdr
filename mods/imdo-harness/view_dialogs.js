@@ -1,13 +1,446 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
-import { closeOverlay, props } from "herdr";
-import { neoButton, neoBadge } from "./ui.js";
+import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
+import { icon, neoButton, neoBadge } from "./ui.js";
 import { addRawNote, addWorker } from "./actions.js";
+import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
+import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel } from "./quota.js";
+
+function renderSwitchMachine(t, close) {
+  const machList = machines();
+  const spList = spaces();
+  const activeSpace = spList.find((s) => s.active) ?? null;
+  const activeMachine = activeSpace?.machine ?? null;
+
+  return v_flex()
+    .size_full()
+    .min_h(0)
+    .bg(t.surface)
+    .p(16)
+    .gap(11)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(icon("server", 15, t.working))
+            .child(div().text_size(14).font_bold().text_color(t.foreground).child("SWITCH MACHINE"))
+        )
+        .child(
+          neoButton("dlg-mach-settings", "Manage", t, {
+            h: 24,
+            px: 8,
+            size: 9.5,
+            onClick: () => {
+              close();
+              run("app.settings", { section: "machines" });
+            },
+          })
+        )
+    )
+    .child(
+      v_flex()
+        .id("dlg-mach-list")
+        .flex_1()
+        .min_h(0)
+        .gap(7)
+        .overflow_y_scrollbar()
+        .children(
+          machList.map((m) => {
+            const name = m.name ?? null;
+            const label = name ?? "This computer (local)";
+            const isCurrent = name === activeMachine;
+            const online = m.layout === "ready";
+            const statusCol = online ? t.done : m.layout === "loading" ? t.blocked : t.unknown;
+            const mSpaces = spList.filter((s) => (s.machine ?? null) === name);
+
+            return v_flex()
+              .p(10)
+              .gap(6)
+              .rounded(11)
+              .bg(isCurrent ? (t.selected ?? "#272347") : t.canvas)
+              .border_t_2()
+              .border_l_2()
+              .border_r(3)
+              .border_b(4)
+              .border_color(isCurrent ? t.accent : t.border)
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(7)
+                      .min_w_0()
+                      .child(div().size(8).rounded_full().flex_none().bg(statusCol))
+                      .child(div().text_size(12).font_bold().text_color(t.foreground).truncate().child(label))
+                  )
+                  .child(
+                    h_flex()
+                      .gap(5)
+                      .child(neoBadge(online ? "READY" : m.layout.toUpperCase(), statusCol, "#0b0c12", { h: 17, px: 5, size: 8.5 }))
+                      .when(isCurrent, (el) => el.child(neoBadge("ACTIVE", t.accent, "#0b0c12", { h: 17, px: 5, size: 8.5 })))
+                  )
+              )
+              .when(mSpaces.length > 0, (el) =>
+                el.child(
+                  h_flex()
+                    .gap(5)
+                    .flex_wrap()
+                    .children(
+                      mSpaces.map((sp) =>
+                        neoButton(`dlg-msp-${sp.id}`, sp.name, t, {
+                          solid: sp.active,
+                          bg: sp.active ? t.working : t.raised,
+                          fg: sp.active ? "#0b0c12" : t.foreground,
+                          h: 23,
+                          px: 8,
+                          size: 9.5,
+                          onClick: () => {
+                            setShared(CUSTOM_DIR_KEY, "");
+                            run("space.select", { id: sp.id });
+                            bumpRev();
+                            close();
+                          },
+                        })
+                      )
+                    )
+                )
+              )
+              .when(online, (el) =>
+                el.child(
+                  h_flex()
+                    .justify_end()
+                    .child(
+                      neoButton(`dlg-mnew-${name ?? "local"}`, "+ New Space here", t, {
+                        h: 22,
+                        px: 8,
+                        size: 9,
+                        onClick: () => {
+                          setShared(CUSTOM_DIR_KEY, "");
+                          run("space.new", { machine: name ?? "" });
+                          bumpRev();
+                          close();
+                        },
+                      })
+                    )
+                )
+              );
+          })
+        )
+    )
+    .child(h_flex().justify_end().child(neoButton("dlg-mclose", "CLOSE", t, { h: 28, onClick: close })));
+}
+
+function renderSwitchDir(view, t, close) {
+  const spList = spaces();
+  const curCustom = String(shared(CUSTOM_DIR_KEY) ?? "").trim();
+
+  return v_flex()
+    .size_full()
+    .min_h(0)
+    .bg(t.surface)
+    .p(16)
+    .gap(11)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(icon("folder", 15, t.blocked))
+            .child(div().text_size(14).font_bold().text_color(t.foreground).child("SWITCH DIRECTORY"))
+        )
+        .child(
+          neoButton("dlg-browse-dir", "BROWSE...", t, {
+            solid: true,
+            bg: t.blocked,
+            fg: "#0b0c12",
+            h: 26,
+            size: 10,
+            onClick: (_e, cx) => {
+              cx.spawn(async () => {
+                const picked = await pickFolder({ prompt: "Select project folder" });
+                if (!picked) return;
+                setShared(CUSTOM_DIR_KEY, picked);
+                bumpRev();
+                notify({ title: "Directory switched", body: picked, level: "success", timeout: 2400 });
+                close();
+              });
+            },
+          })
+        )
+    )
+    // Custom path input
+    .child(
+      h_flex()
+        .gap(6)
+        .items_center()
+        .child(
+          div()
+            .flex_1()
+            .min_w_0()
+            .rounded(9)
+            .bg(t.canvas)
+            .border_2()
+            .border_color(t.input)
+            .px(9)
+            .py(5)
+            .text_size(11.5)
+            .text_color(t.foreground)
+            .child(Input.new(view.dlgDirInput))
+        )
+        .child(
+          neoButton("dlg-dir-apply", "SET", t, {
+            solid: true,
+            bg: t.solid,
+            fg: t.solid_foreground,
+            h: 30,
+            px: 10,
+            size: 10,
+            onClick: () => {
+              const val = view.dlgDirInput.value().trim();
+              if (!val) return;
+              setShared(CUSTOM_DIR_KEY, val);
+              bumpRev();
+              close();
+            },
+          })
+        )
+        .child(
+          neoButton("dlg-dir-space", "+ SPACE", t, {
+            h: 30,
+            px: 9,
+            size: 9.5,
+            tooltip: "Open this folder as a new Herdr space",
+            onClick: () => {
+              const val = view.dlgDirInput.value().trim();
+              if (!val) return;
+              setShared(CUSTOM_DIR_KEY, "");
+              run("space.new", { folder: val, machine: "" });
+              bumpRev();
+              close();
+            },
+          })
+        )
+    )
+    .when(Boolean(curCustom), (el) =>
+      el.child(
+        h_flex()
+          .px(9)
+          .py(6)
+          .rounded(8)
+          .bg("#2a240e")
+          .border_1()
+          .border_color(t.blocked)
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(div().text_size(10).text_color(t.blocked).truncate().child(`Override: ${curCustom}`))
+          .child(
+            neoButton("dlg-dir-reset", "Follow Pane", t, {
+              h: 20,
+              px: 7,
+              size: 8.5,
+              onClick: () => {
+                setShared(CUSTOM_DIR_KEY, "");
+                bumpRev();
+                close();
+              },
+            })
+          )
+      )
+    )
+    .child(div().text_size(10).font_bold().text_color(t.muted).child("EXISTING SPACES"))
+    .child(
+      v_flex()
+        .id("dlg-dir-spaces")
+        .flex_1()
+        .min_h(0)
+        .gap(6)
+        .overflow_y_scrollbar()
+        .children(
+          spList.map((sp) =>
+            h_flex()
+              .id(`dlg-sp-${sp.id}`)
+              .px(10)
+              .py(7)
+              .rounded(9)
+              .bg(sp.active && !curCustom ? (t.selected ?? "#272347") : t.canvas)
+              .border_1()
+              .border_color(sp.active && !curCustom ? t.accent : t.border)
+              .items_center()
+              .justify_between()
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click(() => {
+                setShared(CUSTOM_DIR_KEY, "");
+                run("space.select", { id: sp.id });
+                bumpRev();
+                close();
+              })
+              .child(
+                v_flex()
+                  .min_w_0()
+                  .child(div().text_size(11.5).font_bold().text_color(t.foreground).truncate().child(sp.name))
+                  .child(div().text_size(9.5).text_color(t.dim).truncate().child(sp.folder || (sp.machine ? `remote: ${sp.machine}` : "~")))
+              )
+              .child(neoBadge(sp.machine ? sp.machine : "LOCAL", sp.machine ? t.working : t.done, "#0b0c12", { h: 16, px: 5, size: 8 }))
+          )
+        )
+    )
+    .child(h_flex().justify_end().child(neoButton("dlg-dclose", "CLOSE", t, { h: 28, onClick: close })));
+}
+
+function renderPickModel(view, t, close) {
+  const scopes = [
+    { id: "default", label: "DEFAULT", col: t.accent },
+    { id: "discuss", label: "DISCUSS", col: "#a78bfa" },
+    { id: "A", label: "TRACK A", col: "#22d3ee" },
+    { id: "B", label: "TRACK B", col: "#facc15" },
+    { id: "C", label: "TRACK C", col: "#fb7185" },
+    { id: "deploy", label: "DEPLOY", col: "#a3e635" },
+  ];
+  const cfg = getModelConfig();
+  const models = getAvailableModels();
+  const curScope = view.dlgModelScope || props()?.scope || "default";
+  const curSelected = cfg[curScope] || cfg.default;
+
+  return v_flex()
+    .size_full()
+    .min_h(0)
+    .bg(t.surface)
+    .p(16)
+    .gap(11)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(icon("cpu", 15, t.accent))
+            .child(div().text_size(14).font_bold().text_color(t.foreground).child("SELECT MODEL"))
+        )
+        .child(
+          neoButton("dlg-refresh-models", "REFRESH", t, {
+            icon: "refresh",
+            h: 24,
+            px: 8,
+            size: 9.5,
+            onClick: (_e, cx) => {
+              cx.spawn(async (cx) => {
+                await refreshModels();
+                cx.notify();
+              });
+            },
+          })
+        )
+    )
+    // Scope pills
+    .child(
+      h_flex()
+        .gap(4)
+        .children(
+          scopes.map((sc) => {
+            const active = curScope === sc.id;
+            return div()
+              .id(`mscope-${sc.id}`)
+              .flex_1()
+              .h(26)
+              .rounded(7)
+              .flex()
+              .items_center()
+              .justify_center()
+              .bg(active ? sc.col : t.raised)
+              .border_2()
+              .border_color(active ? "#05060a" : t.border)
+              .text_size(8.5)
+              .font_bold()
+              .text_color(active ? "#0b0c12" : t.muted)
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                view.dlgModelScope = sc.id;
+                cx.notify();
+              })
+              .child(sc.label);
+          })
+        )
+    )
+    .child(
+      div()
+        .text_size(10)
+        .text_color(t.muted)
+        .child(`Active for ${curScope.toUpperCase()}: ${shortModelLabel(curSelected)} (${curSelected})`)
+    )
+    // Models list
+    .child(
+      v_flex()
+        .id("dlg-models-scroll")
+        .flex_1()
+        .min_h(0)
+        .gap(6)
+        .overflow_y_scrollbar()
+        .children(
+          models.map((m) => {
+            const selected = m.id === curSelected;
+            const isHelium = /helium/i.test(m.id);
+            const effort = (m.id.match(/(xhigh|high|medium|low)$/i)?.[1] ?? "").toUpperCase();
+            return h_flex()
+              .id(`mopt-${m.id}`)
+              .px(10)
+              .py(8)
+              .rounded(10)
+              .bg(selected ? "#1c2b0d" : t.canvas)
+              .border_t_2()
+              .border_l_2()
+              .border_r(3)
+              .border_b(4)
+              .border_color(selected ? t.done : t.border)
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .cursor_pointer()
+              .hover((s) => s.bg(selected ? "#233611" : t.hover))
+              .on_click(() => {
+                setModelForScope(curScope, m.id);
+                notify({ title: `Model updated (${curScope})`, body: m.label, level: "success", timeout: 2000 });
+                close();
+              })
+              .child(
+                v_flex()
+                  .min_w_0()
+                  .child(div().text_size(12).font_bold().text_color(t.foreground).child(m.label))
+                  .child(div().text_size(9.5).text_color(t.dim).child(m.id))
+              )
+              .child(
+                h_flex()
+                  .gap(4)
+                  .child(neoBadge(isHelium ? "HELIUM" : "HYDROGEN", isHelium ? t.accent : t.working, "#0b0c12", { h: 17, px: 5, size: 8 }))
+                  .when(Boolean(effort), (el) => el.child(neoBadge(effort, selected ? t.done : t.raised, selected ? "#0b0c12" : t.muted, { h: 17, px: 5, size: 8 })))
+              );
+          })
+        )
+    )
+    .child(h_flex().justify_end().child(neoButton("dlg-mod-close", "CLOSE", t, { h: 28, onClick: close })));
+}
 
 export function renderDialog(view, t) {
   const p = props();
   const kind = p?.kind ?? "add_note";
   const close = () => p?.overlay && closeOverlay(p.overlay);
+
+  if (kind === "switch_machine") return renderSwitchMachine(t, close);
+  if (kind === "switch_dir") return renderSwitchDir(view, t, close);
+  if (kind === "pick_model") return renderPickModel(view, t, close);
 
   if (kind === "add_worker") {
     const tracks = [

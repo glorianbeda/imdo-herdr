@@ -1,8 +1,9 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
-import { shared, setShared } from "herdr";
+import { shared, setShared, openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { SELECTED_DISC_KEY } from "./state.js";
+import { getModelConfig, shortModelLabel } from "./quota.js";
 import { addRawNote, deleteNote, selectDiscussionOption, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
 
 export function renderDiscussView(view, t) {
@@ -208,6 +209,18 @@ export function renderDiscussView(view, t) {
                 .gap(7)
                 .child(icon("bolt", 15, t.blocked))
                 .child(div().text_size(13).font_bold().text_color(t.foreground).child("DISCUSS OPTION PICKER"))
+                .child(
+                  neoButton("disc-model-btn", shortModelLabel(getModelConfig().discuss), t, {
+                    icon: "cpu",
+                    iconSize: 11,
+                    h: 24,
+                    px: 8,
+                    size: 9.5,
+                    tooltip: "Switch model used for /discuss & /improvements",
+                    onClick: () =>
+                      openOverlay({ mod: "imdo-harness", kind: "dialog", width: 470, height: 470, props: { role: "dialog", kind: "pick_model", scope: "discuss" } }),
+                  })
+                )
             )
             .child(
               h_flex()

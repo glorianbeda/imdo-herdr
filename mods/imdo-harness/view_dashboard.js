@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
-import { getQuota, refreshQuota } from "./quota.js";
+import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
 import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal } from "./actions.js";
 
 export function renderDashboard(view, t) {
@@ -86,6 +86,22 @@ export function renderDashboard(view, t) {
                   )
                 )
             )
+            .when(Boolean(q.accountEmail), (el) =>
+              el.child(
+                h_flex()
+                  .px(7)
+                  .py(3)
+                  .rounded(6)
+                  .bg(t.canvas)
+                  .border_1()
+                  .border_color(t.border)
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(div().text_size(9).font_bold().text_color(t.dim).child("ACCOUNT"))
+                  .child(div().text_size(10).font_bold().text_color(t.accent).truncate().child(q.accountEmail))
+              )
+            )
             .when(buckets.length === 0, (el) =>
               el.child(
                 div()
@@ -120,6 +136,66 @@ export function renderDashboard(view, t) {
             .when(Boolean(q.groupName) && buckets.length > 0, (el) =>
               el.child(div().text_size(9.5).text_color(t.dim).truncate().child(q.groupDesc || q.groupName))
             )
+        )
+        // 1.5) MODEL ROUTING CARD (switch model per workflow stage)
+        .child(
+          (() => {
+            const mcfg = getModelConfig();
+            const chips = [
+              { scope: "discuss", label: "DISCUSS", col: "#a78bfa" },
+              { scope: "A", label: "TRACK A", col: "#22d3ee" },
+              { scope: "B", label: "TRACK B", col: "#facc15" },
+              { scope: "C", label: "TRACK C", col: "#fb7185" },
+              { scope: "deploy", label: "DEPLOY", col: "#a3e635" },
+            ];
+            return neoCard(t, { pad: 10, gap: 6 })
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .child(icon("cpu", 13, t.accent))
+                      .child(div().text_size(10.5).font_bold().text_color(t.foreground).child("MODEL ROUTING"))
+                  )
+                  .child(
+                    neoButton("dash-pick-default-model", shortModelLabel(mcfg.default), t, {
+                      h: 21,
+                      px: 7,
+                      size: 9,
+                      onClick: () =>
+                        openOverlay({ mod: "imdo-harness", kind: "dialog", width: 470, height: 470, props: { role: "dialog", kind: "pick_model", scope: "default" } }),
+                    })
+                  )
+              )
+              .child(
+                v_flex()
+                  .gap(4)
+                  .children(
+                    chips.map((c) =>
+                      h_flex()
+                        .id(`dash-mchip-${c.scope}`)
+                        .px(7)
+                        .py(4)
+                        .rounded(7)
+                        .bg(t.canvas)
+                        .border_1()
+                        .border_color(t.border)
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click(() =>
+                          openOverlay({ mod: "imdo-harness", kind: "dialog", width: 470, height: 470, props: { role: "dialog", kind: "pick_model", scope: c.scope } })
+                        )
+                        .child(neoBadge(c.label, c.col, "#0b0c12", { h: 16, px: 5, size: 8 }))
+                        .child(div().text_size(10).font_semibold().text_color(t.foreground).child(shortModelLabel(mcfg[c.scope])))
+                    )
+                  )
+              );
+          })()
         )
         // 2) WORKERS ROSTER & AUTO-ASSIGN
         .child(

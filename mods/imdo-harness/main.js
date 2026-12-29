@@ -2,7 +2,7 @@ import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking } from "herdr";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
-import { refreshQuota } from "./quota.js";
+import { refreshQuota, refreshModels } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
 import { renderTabsBar } from "./view_tabs.js";
 import { renderPaneHeader } from "./view_pane.js";
@@ -36,16 +36,18 @@ export default class ImdoHarness extends View {
       this.noteBodyInput = TextareaState.new({ placeholder: "Write your raw note or improvement idea...", rows: 3 });
       this.dlgName = InputState.new({ placeholder: "e.g. Kira" });
       this.dlgRole = InputState.new({ placeholder: "e.g. Frontend Architect" });
+      this.dlgDirInput = InputState.new({ placeholder: "/home/gbeda/Development/my-project" });
+      this.dlgModelScope = props()?.scope ?? "default";
     }
 
     if (checking()) return;
 
     this.reload(cx);
 
-    // Only the dashboard polls live Antigravity quota (shared with sidebar).
+    // Only the dashboard polls live Antigravity quota & models (shared with all views).
     if (this.role === "dashboard") {
       cx.spawn(async () => {
-        await refreshQuota({ force: true });
+        await Promise.all([refreshQuota({ force: true }), refreshModels()]);
       });
       cx.timer.every(60000, () => {
         if (window()?.visible === false) return;

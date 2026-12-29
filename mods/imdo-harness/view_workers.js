@@ -110,7 +110,13 @@ export function renderWorkersSidebar(view, t) {
   const fiveH = q.buckets?.find((b) => b.window === "5h");
   const activeCount = merged.filter((w) => w.status === "working" || w.status === "in_progress").length;
   const blockedCount = merged.filter((w) => w.status === "blocked").length;
-  const projName = snapshot?.info?.projectName ?? spaces().find((s) => s.active)?.name ?? "workspace";
+  const activeSpace = spaces().find((s) => s.active) ?? null;
+  const activeMachine = activeSpace?.machine ?? null;
+  const machLabel = activeMachine ? activeMachine : "local";
+  const projName = snapshot?.info?.projectName ?? activeSpace?.name ?? "workspace";
+  const dirTip = snapshot?.info?.isCustom
+    ? `Custom dir: ${snapshot.info.dir}`
+    : snapshot?.info?.remoteFolder || snapshot?.info?.dir || projName;
 
   return v_flex()
     .size_full()
@@ -160,20 +166,74 @@ export function renderWorkersSidebar(view, t) {
           })
         )
     )
-    // Compact Antigravity Quota Strip
+    // Machine & Directory Switcher Bar
     .child(
       h_flex()
+        .flex_none()
+        .gap(6)
+        .child(
+          h_flex()
+            .id("sb-switch-machine")
+            .h(28)
+            .flex_1()
+            .min_w_0()
+            .px(8)
+            .gap(5)
+            .items_center()
+            .rounded(9)
+            .bg(t.surface)
+            .border_t_1()
+            .border_l_1()
+            .border_r_2()
+            .border_b_3()
+            .border_color(activeMachine ? t.working : t.border)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(`Machine: ${activeMachine ?? "This computer"} — click to switch`)
+            .on_click(() =>
+              openOverlay({ mod: "imdo-harness", kind: "dialog", width: 440, height: 390, props: { role: "dialog", kind: "switch_machine" } })
+            )
+            .child(icon("server", 12, activeMachine ? t.working : t.done))
+            .child(div().text_size(10).font_bold().text_color(t.foreground).truncate().flex_1().child(machLabel))
+        )
+        .child(
+          h_flex()
+            .id("sb-switch-dir")
+            .h(28)
+            .flex_1()
+            .min_w_0()
+            .px(8)
+            .gap(5)
+            .items_center()
+            .rounded(9)
+            .bg(t.surface)
+            .border_t_1()
+            .border_l_1()
+            .border_r_2()
+            .border_b_3()
+            .border_color(snapshot?.info?.isCustom ? t.blocked : t.border)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover))
+            .tooltip(`${dirTip} — click to switch directory`)
+            .on_click(() =>
+              openOverlay({ mod: "imdo-harness", kind: "dialog", width: 480, height: 420, props: { role: "dialog", kind: "switch_dir" } })
+            )
+            .child(icon("folder", 12, snapshot?.info?.isCustom ? t.blocked : t.accent))
+            .child(div().text_size(10).font_bold().text_color(t.foreground).truncate().flex_1().child(projName))
+        )
+    )
+    // Compact Antigravity Quota Strip
+    .child(
+      v_flex()
         .id("sb-quota-strip")
         .flex_none()
         .px(9)
         .py(6)
+        .gap(3)
         .rounded(10)
         .bg(t.surface)
         .border_2()
         .border_color(t.border)
-        .items_center()
-        .justify_between()
-        .gap(6)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
         .on_click(() => refreshQuota({ force: true }))
@@ -181,30 +241,39 @@ export function renderWorkersSidebar(view, t) {
         .child(
           h_flex()
             .items_center()
-            .gap(5)
-            .child(icon("gauge", 13, t.accent))
-            .child(div().text_size(10).font_bold().text_color(t.muted).child("AGY"))
-        )
-        .child(
-          h_flex()
+            .justify_between()
             .gap(6)
-            .items_center()
             .child(
-              neoBadge(
-                `WK ${weekly?.pct != null ? `${Math.round(weekly.pct)}%` : "--"}`,
-                weekly?.pct != null ? quotaColor(weekly.pct, t) : t.raised,
-                weekly?.pct != null ? "#0b0c12" : t.muted,
-                { px: 5, h: 18, size: 9 }
-              )
+              h_flex()
+                .items_center()
+                .gap(5)
+                .child(icon("gauge", 13, t.accent))
+                .child(div().text_size(10).font_bold().text_color(t.muted).child("AGY"))
             )
             .child(
-              neoBadge(
-                `5H ${fiveH?.pct != null ? `${Math.round(fiveH.pct)}%` : "--"}`,
-                fiveH?.pct != null ? quotaColor(fiveH.pct, t) : t.raised,
-                fiveH?.pct != null ? "#0b0c12" : t.muted,
-                { px: 5, h: 18, size: 9 }
-              )
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(
+                  neoBadge(
+                    `WK ${weekly?.pct != null ? `${Math.round(weekly.pct)}%` : "--"}`,
+                    weekly?.pct != null ? quotaColor(weekly.pct, t) : t.raised,
+                    weekly?.pct != null ? "#0b0c12" : t.muted,
+                    { px: 5, h: 18, size: 9 }
+                  )
+                )
+                .child(
+                  neoBadge(
+                    `5H ${fiveH?.pct != null ? `${Math.round(fiveH.pct)}%` : "--"}`,
+                    fiveH?.pct != null ? quotaColor(fiveH.pct, t) : t.raised,
+                    fiveH?.pct != null ? "#0b0c12" : t.muted,
+                    { px: 5, h: 18, size: 9 }
+                  )
+                )
             )
+        )
+        .when(Boolean(q.accountEmail), (el) =>
+          el.child(div().text_size(9).text_color(t.dim).truncate().child(q.accountEmail))
         )
     )
     // Section Header + Counts

@@ -8,12 +8,9 @@ Custom **Herdr app** layout and mod built from scratch around **`imdo-skills`**,
 
 - **No default Spaces sidebar** — left panel shows live **Worker Session Cards** (custom agent names like `Vex · Analyst`, `Kael · Frontend`, `Nora · Backend`, `Raka · Verifier`, `Sora · Deployer` + live unmanaged agent sessions) with status, active task, terminal address, and 1-click focus.
 - **Top View Switcher** — switch the center workspace instantly between **TERM** (live terminals), **KANBAN** (board + undone tasks list), **NOTES** (raw notes inbox + interactive A/B/C `/discuss` option picker), and **FLOW** (n8n-style agent progress pipeline graph).
-- **Right Dashboard Panel** —
-  - Live **Antigravity Quota** bars (`Weekly Limit` & `5-Hour Limit` remaining %, fetched via `agy usage --json`)
-  - **Workers Roster** (`+ Add` custom worker, `AUTO-ASSIGN TASKS` to free matching workers)
-  - **Pending Tasks Queue** (auto-parsed from `docs/improvements/`)
-  - **Notes & Discuss** queue
-  - **Deployer Control** (`/release`, minor bump, major bump)
+- **Machine & Directory Switcher** — top left pills switch between **This computer** / any remote SSH machine (`hc machine ls`) and switch Herdr spaces, browse a local folder (`pickFolder`), or override any custom project path.
+- **Antigravity Quota + Active Account Email** — shows live `Weekly Limit` & `5-Hour Limit` remaining %, reset countdowns, and the active signed-in email (read from `agy`'s CLI log).
+- **Per-Stage Model Routing** — live model list from `agy models` (Helium / Hydrogen, Low / Med / High / XHigh) with clickable chips for **Default**, **Discuss**, **Track A (FE)**, **Track B (BE)**, **Track C (Verifier)**, and **Deployer** — automatically passed as `--model <id>` when spawning `agy`.
 - **n8n-Style Pipeline Network (`FLOW`)** — 8-node serpentine graph with smooth dashed/solid cubic-bezier connectors, port dots, live pulsing status indicators, and a click-to-inspect detail panel.
 - **Soft-Rounded Neo-Brutalism Dark Mode (`themes/imdo-dark.json`)** — obsidian canvas (`#0b0c12`), crisp thick bevel borders (`#363b54`), electric lime (`#a3e635`), cyber cyan (`#22d3ee`), acid amber (`#facc15`), hot coral (`#fb7185`), and electric violet (`#a78bfa`).
 
