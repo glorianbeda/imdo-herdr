@@ -1,8 +1,49 @@
 import { run, hc, exec, notify, shared, setShared, agents, spaces } from "herdr";
 import { writeImdoJson, bumpRev, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
-import { resolveModelForTrack, shortModelLabel } from "./quota.js";
+import { resolveModelForTrack, shortModelLabel, getQuota } from "./quota.js";
+import { formatResetCountdown } from "./ui.js";
 
 export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
+export const RETRY_QUEUE_KEY = "imdo.retryQueue";
+
+export function getRetryQueue() {
+  const q = shared(RETRY_QUEUE_KEY);
+  return Array.isArray(q) ? q : [];
+}
+
+export function enqueueRetry(item) {
+  const cur = getRetryQueue().filter((x) => !(x.taskId === item.taskId && x.machine === item.machine));
+  setShared(RETRY_QUEUE_KEY, [{ ...item, queuedAt: new Date().toISOString() }, ...cur].slice(0, 20));
+}
+
+export function removeRetry(taskId, machine = null) {
+  const cur = getRetryQueue().filter((x) => !(x.taskId === taskId && (machine === null || x.machine === machine)));
+  setShared(RETRY_QUEUE_KEY, cur);
+}
+
+export function clearRetryQueue() {
+  setShared(RETRY_QUEUE_KEY, []);
+}
+
+/** Checks whether the active machine's Antigravity quota has room to start a task. */
+export function checkQuotaReady(machine = null) {
+  const q = getQuota(machine);
+  const buckets = Array.isArray(q?.buckets) ? q.buckets : [];
+  if (buckets.length === 0) return { ok: true, bucket: null };
+  const exhausted = buckets.find((b) => typeof b.pct === "number" && b.pct <= 2);
+  if (exhausted) {
+    return {
+      ok: false,
+      bucket: exhausted,
+      pct: exhausted.pct,
+      window: exhausted.window || exhausted.name,
+      resetTime: exhausted.resetTime || null,
+      countdown: formatResetCountdown(exhausted.resetTime),
+      account: q.accountEmail || null,
+    };
+  }
+  return { ok: true, bucket: null };
+}
 
 export function getRunMode() {
   return shared(RUN_MODE_KEY) === "headless" ? "headless" : "reuse";
@@ -281,7 +322,43 @@ export async function discussConflict(conflict, snapshot, mergedWorkers) {
   await triggerDiscussForNote(note, snapshot, mergedWorkers);
 }
 
-export async function sendTaskToWorker(worker, task, snapshot) {
+export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
+  const targetMachine = snapshot?.info?.machine ?? null;
+
+  // Quota-full pre-flight gate: queue task cleanly for retry instead of burning/failing a session!
+  if (!opts.ignoreQuota) {
+    const qCheck = checkQuotaReady(targetMachine);
+    if (!qCheck.ok) {
+      enqueueRetry({
+        taskId: task.id,
+        title: task.title,
+        track: task.track,
+        worker: worker.name,
+        machine: targetMachine ?? "local",
+        resetTime: qCheck.resetTime,
+        window: qCheck.window,
+        reason: "quota_full",
+      });
+      await appendEvent(
+        {
+          kind: "task",
+          worker: worker.name,
+          task: task.id,
+          status: "blocked",
+          message: `Kuota ${qCheck.window} habis (${qCheck.pct}%) — ${task.id} masuk Retry Queue${qCheck.countdown ? `, reset ${qCheck.countdown}` : ""}`,
+        },
+        snapshot
+      );
+      notify({
+        title: `Kuota penuh (${qCheck.window}: ${qCheck.pct}%)`,
+        body: `${task.id} disimpan di Retry Queue${qCheck.countdown ? ` · reset dalam ${qCheck.countdown}` : ""}.`,
+        level: "warning",
+        timeout: 6000,
+      });
+      return false;
+    }
+  }
+
   // Pre-dispatch collision guard: refuse duplicate assignment or active claim collision.
   const holder = (snapshot.workers ?? []).find(
     (w) => w.id !== worker.id && w.current_task === task.id && w.status !== "idle" && w.status !== "done"
@@ -343,11 +420,55 @@ export async function sendTaskToWorker(worker, task, snapshot) {
 }
 
 export async function autoDispatchTasks(snapshot, mergedWorkers) {
-  const pending = (snapshot.tasks ?? []).filter((t) => t.status === "pending");
+  const targetMachine = snapshot?.info?.machine ?? null;
+  const qCheck = checkQuotaReady(targetMachine);
+  const awaitingUser = (snapshot.discussions ?? []).filter((d) => (d.questions ?? []).some((q) => !q.selected));
+  const rawNotes = (snapshot.notes ?? []).filter((n) => n.status === "raw");
+
+  // Auto-assign ONLY runs ready executable tasks (never items waiting for user answers in /discuss!).
+  const pending = (snapshot.tasks ?? []).filter((t) => {
+    if (t.status !== "pending" || t.locked) return false;
+    // Skip Track C until all Track A & B tasks of the same run are completed!
+    if (t.track === "C") {
+      const abOpen = (snapshot.tasks ?? []).some((x) => (x.track === "A" || x.track === "B") && x.status !== "completed");
+      if (abOpen) return false;
+    }
+    return true;
+  });
+
   if (pending.length === 0) {
-    notify({ title: "No pending tasks", body: "Semua task sudah dikerjakan atau buat /improvements baru.", level: "info", timeout: 3000 });
+    const waitingMsg =
+      awaitingUser.length > 0
+        ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
+        : rawNotes.length > 0
+          ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
+          : "Tidak ada task pending siap jalan.";
+    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: "info", timeout: 4000 });
     return 0;
   }
+
+  if (!qCheck.ok) {
+    for (const tk of pending.slice(0, 4)) {
+      enqueueRetry({
+        taskId: tk.id,
+        title: tk.title,
+        track: tk.track,
+        worker: null,
+        machine: targetMachine ?? "local",
+        resetTime: qCheck.resetTime,
+        window: qCheck.window,
+        reason: "quota_full",
+      });
+    }
+    notify({
+      title: `Kuota penuh (${qCheck.window}: ${qCheck.pct}%)`,
+      body: `${Math.min(pending.length, 4)} task masuk Retry Queue${qCheck.countdown ? ` · reset ${qCheck.countdown}` : ""}.`,
+      level: "warning",
+      timeout: 6000,
+    });
+    return 0;
+  }
+
   let dispatched = 0;
   const used = new Set();
   for (const task of pending) {
@@ -361,8 +482,49 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
   }
   if (dispatched === 0) {
     notify({ title: "No idle matching worker", body: "Tambah worker baru atau tunggu worker aktif selesai.", level: "warning", timeout: 3200 });
+  } else if (awaitingUser.length > 0) {
+    notify({
+      title: `${dispatched} task jalan (diskusi dilewati)`,
+      body: `${awaitingUser.length} diskusi menunggu jawabanmu di tab NOTES.`,
+      level: "info",
+      timeout: 3600,
+    });
   }
   return dispatched;
+}
+
+export async function retryQueuedTasks(snapshot, mergedWorkers) {
+  const mk = snapshot?.info?.machine ?? "local";
+  const queue = getRetryQueue().filter((x) => (x.machine ?? "local") === mk);
+  if (queue.length === 0) return 0;
+  const qCheck = checkQuotaReady(snapshot?.info?.machine ?? null);
+  if (!qCheck.ok) {
+    notify({
+      title: `Kuota masih habis (${qCheck.pct}%)`,
+      body: `Reset dalam ${qCheck.countdown || "beberapa saat lagi"}.`,
+      level: "warning",
+      timeout: 4000,
+    });
+    return 0;
+  }
+  let ran = 0;
+  for (const item of queue) {
+    const task = (snapshot.tasks ?? []).find((t) => t.id === item.taskId);
+    if (!task) {
+      removeRetry(item.taskId, mk);
+      continue;
+    }
+    const worker =
+      mergedWorkers.find((w) => !w.unmanaged && w.name === item.worker && w.status !== "working") ??
+      mergedWorkers.find((w) => !w.unmanaged && w.track === task.track && w.status !== "working");
+    if (!worker) continue;
+    const ok = await sendTaskToWorker(worker, task, snapshot);
+    if (ok) {
+      removeRetry(item.taskId, mk);
+      ran += 1;
+    }
+  }
+  return ran;
 }
 
 export async function addRawNote({ title, body, priority = "med" }, snapshot) {

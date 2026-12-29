@@ -1,7 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { addRawNote } from "./actions.js";
+import { addRawNote, getRetryQueue } from "./actions.js";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -74,7 +74,22 @@ export default class ImdoHarness extends View {
       });
       cx.timer.every(60000, () => {
         if (window()?.visible === false) return;
-        refreshQuota({ force: false });
+        const curM = getActiveMachine();
+        refreshQuota({ force: false, machine: curM }).then((q) => {
+          const rq = getRetryQueue().filter((x) => (x.machine ?? "local") === (curM ?? "local"));
+          const ready = (q?.buckets ?? []).every((b) => typeof b.pct !== "number" || b.pct >= 5);
+          if (rq.length > 0 && ready && !this.notifiedQuotaRefill) {
+            this.notifiedQuotaRefill = true;
+            notify({
+              title: "Kuota Antigravity sudah terisi!",
+              body: `${rq.length} task di Retry Queue siap dijalankan — klik RETRY NOW di Dashboard.`,
+              level: "success",
+              timeout: 7000,
+            });
+          } else if (!ready) {
+            this.notifiedQuotaRefill = false;
+          }
+        });
       });
     }
 

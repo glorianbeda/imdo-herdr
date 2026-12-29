@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, resetAgentSession, RUN_MODE_KEY, getRunMode } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, resetAgentSession, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -138,6 +138,58 @@ export function renderDashboard(view, t) {
             .when(Boolean(q.groupName) && buckets.length > 0, (el) =>
               el.child(div().text_size(9.5).text_color(t.dim).truncate().child(q.groupDesc || q.groupName))
             )
+            // Retry Queue strip when tasks are waiting for quota refill
+            .when(getRetryQueue().length > 0, (el) => {
+              const rq = getRetryQueue().filter((x) => (x.machine ?? "local") === (activeMachine ?? "local"));
+              if (rq.length === 0) return el;
+              return el.child(
+                v_flex()
+                  .p(7)
+                  .gap(5)
+                  .rounded(8)
+                  .bg("#2a240e")
+                  .border_1()
+                  .border_color(t.blocked)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .justify_between()
+                      .child(div().text_size(9.5).font_bold().text_color(t.blocked).child(`RETRY QUEUE (${rq.length})`))
+                      .child(
+                        h_flex()
+                          .gap(4)
+                          .child(
+                            neoButton("rq-retry-now", "RETRY NOW", t, {
+                              solid: true,
+                              bg: t.blocked,
+                              fg: "#0b0c12",
+                              h: 19,
+                              px: 6,
+                              size: 8,
+                              onClick: () => retryQueuedTasks(snapshot, merged),
+                            })
+                          )
+                          .child(
+                            neoButton("rq-clear", "x", t, {
+                              h: 19,
+                              px: 5,
+                              size: 8,
+                              onClick: () => clearRetryQueue(),
+                            })
+                          )
+                      )
+                  )
+                  .children(
+                    rq.slice(0, 3).map((item) =>
+                      div()
+                        .text_size(9)
+                        .text_color(t.muted)
+                        .truncate()
+                        .child(`${item.taskId}: ${item.title}${item.resetTime ? ` · reset ${formatResetCountdown(item.resetTime)}` : ""}`)
+                    )
+                  )
+              );
+            })
         )
         // 1.5) MODEL ROUTING CARD (switch model per workflow stage)
         .child(

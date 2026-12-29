@@ -503,6 +503,7 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
   const activeSpace = spaces().find((s) => s.active) ?? null;
   const activeMachine = activeSpace?.machine ?? null;
   const matchedTerminals = new Set();
+  const claimedTaskIds = new Set();
 
   const merged = configuredWorkers.map((w) => {
     const nameLower = (w.name ?? "").toLowerCase();
@@ -526,10 +527,12 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
         })
       : null;
 
-    const assignedTask = tasks.find((tk) => tk.id === w.current_task) ??
+    const assignedTask =
+      (w.current_task ? tasks.find((tk) => tk.id === w.current_task && !claimedTaskIds.has(tk.id)) : null) ??
       (w.track && ["A", "B", "C"].includes(w.track)
-        ? tasks.find((tk) => tk.track === w.track && tk.status === "in_progress")
+        ? tasks.find((tk) => tk.track === w.track && tk.status === "in_progress" && !claimedTaskIds.has(tk.id))
         : null);
+    if (assignedTask) claimedTaskIds.add(assignedTask.id);
 
     let status = w.status ?? "idle";
     let terminal = w.terminal ?? null;
