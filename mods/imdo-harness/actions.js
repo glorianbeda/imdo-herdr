@@ -673,8 +673,26 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
       return `${q.id}=${selKey}${selOpt ? ` (${selOpt.label})` : ""}`;
     })
     .join("; ");
-  const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan final user dari UI: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C sesuai seluruh pilihan user.`;
+  const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan final user dari UI: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C sesuai seluruh pilihan user. Setelah selesai, ubah status ${disc.id} menjadi "planned" di .imdo/discussions.json dan .imdo/notes.json.`;
   setShared(SELECTED_DISC_KEY, disc.id);
+
+  // Immediately mark note & discussion as "planned" so the KIRIM /IMPROVEMENTS button disappears cleanly!
+  const targetNoteId = disc.note_id || disc.id;
+  const nextDiscs = (snapshot.discussions ?? []).map((d) =>
+    d.id === disc.id ? { ...d, status: "planned", updated_at: new Date().toISOString() } : d
+  );
+  const nextNotes = (snapshot.notes ?? []).map((n) =>
+    n.id === targetNoteId || n.discussion_id === disc.id
+      ? { ...n, status: "planned", discussion_id: disc.id, updated_at: new Date().toISOString() }
+      : n
+  );
+  snapshot.discussions = nextDiscs;
+  snapshot.notes = nextNotes;
+  await Promise.all([
+    writeImdoJson("discussions.json", { version: 1, discussions: nextDiscs }, snapshot.info),
+    writeImdoJson("notes.json", { version: 1, notes: nextNotes }, snapshot.info),
+  ]);
+
   await spawnWorkerSession(analyst, prompt, snapshot, {
     scope: "discuss",
     logKind: "discuss",

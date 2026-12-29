@@ -4,7 +4,7 @@ import { shared, setShared, openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { SELECTED_DISC_KEY } from "./state.js";
 import { getModelConfig, shortModelLabel } from "./quota.js";
-import { deleteNote, resetNoteToRaw, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion } from "./actions.js";
+import { deleteNote, resetNoteToRaw, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion, switchCenterView } from "./actions.js";
 
 export function renderDiscussView(view, t) {
   const snapshot = view.snapshot;
@@ -126,18 +126,21 @@ export function renderDiscussView(view, t) {
                 const qs = linkedDisc?.questions ?? [];
                 const answeredN = qs.filter((q) => Boolean(q.selected)).length;
                 const unansweredN = qs.length - answeredN;
-                const needsAnswer = Boolean(linkedDisc && unansweredN > 0);
-                const isDecided = Boolean(linkedDisc && qs.length > 0 && unansweredN === 0);
+                const isPlanned = linkedDisc?.status === "planned" || n.status === "planned" || n.status === "done";
+                const needsAnswer = Boolean(linkedDisc && !isPlanned && unansweredN > 0);
+                const isDecided = Boolean(linkedDisc && !isPlanned && qs.length > 0 && unansweredN === 0);
                 const isSelected = activeNavId === n.id || (discId && activeNavId === discId);
                 const cardBorder = isSelected
                   ? "#ffffff"
-                  : needsAnswer
-                    ? t.blocked
-                    : isDecided
-                      ? t.done
-                      : n.status === "discussing"
-                        ? t.working
-                        : t.border;
+                  : isPlanned
+                    ? t.border
+                    : needsAnswer
+                      ? t.blocked
+                      : isDecided
+                        ? t.done
+                        : n.status === "discussing"
+                          ? t.working
+                          : t.border;
                 return neoCard(t, {
                   pad: 9,
                   gap: 5,
@@ -165,6 +168,9 @@ export function renderDiscussView(view, t) {
                             el.child(div().size(7).rounded_full().flex_none().bg(t.working).loop("opacity", { from: 0.35, to: 1, period: 950 }))
                           )
                           .child(neoBadge(n.id, t.raised, t.foreground, { border: t.border, h: 16, px: 5, size: 8.5 }))
+                          .when(isPlanned, (el) =>
+                            el.child(neoBadge(n.status === "done" ? "SELESAI" : "JADI TASKS", t.raised, t.done, { border: t.done, h: 16, px: 5, size: 8 }))
+                          )
                           .when(needsAnswer, (el) =>
                             el.child(neoBadge(`PERLU JAWAB (${unansweredN})`, t.blocked, "#0b0c12", { h: 16, px: 5, size: 8 }))
                           )
@@ -256,7 +262,22 @@ export function renderDiscussView(view, t) {
                               },
                             })
                           )
-                          .when(isDecided, (r) =>
+                          .when(isPlanned, (r) =>
+                            r.child(
+                              neoButton(`nkanban-${n.id}`, "LIHAT KANBAN", t, {
+                                icon: "kanban",
+                                iconSize: 10,
+                                h: 22,
+                                px: 8,
+                                size: 8.5,
+                                onClick: (_e, cx) => {
+                                  cx.stop_propagation();
+                                  switchCenterView("kanban-view");
+                                },
+                              })
+                            )
+                          )
+                          .when(!isPlanned && isDecided, (r) =>
                             r.child(
                               neoButton(`nsend-${n.id}`, "KIRIM /IMPROVEMENTS", t, {
                                 solid: true,
@@ -274,7 +295,7 @@ export function renderDiscussView(view, t) {
                               })
                             )
                           )
-                          .when(!isDecided, (r) =>
+                          .when(!isPlanned && !isDecided, (r) =>
                             r.child(
                               neoButton(`nview-${n.id}`, `JAWAB (${answeredN}/${qs.length})`, t, {
                                 solid: true,
@@ -611,7 +632,8 @@ export function renderDiscussView(view, t) {
           const d = selectedDisc;
           const qs = d.questions ?? [];
           const answered = qs.filter((q) => Boolean(q.selected)).length;
-          const ready = qs.length > 0 && answered === qs.length;
+          const isPlanned = d.status === "planned";
+          const ready = !isPlanned && qs.length > 0 && answered === qs.length;
           return el.child(
             h_flex()
               .flex_none()
@@ -623,7 +645,7 @@ export function renderDiscussView(view, t) {
               .border_l_2()
               .border_r(3)
               .border_b(4)
-              .border_color(ready ? t.done : t.blocked)
+              .border_color(isPlanned ? t.border : ready ? t.done : t.blocked)
               .items_center()
               .justify_between()
               .gap(8)
@@ -632,21 +654,41 @@ export function renderDiscussView(view, t) {
                   .items_center()
                   .gap(6)
                   .min_w_0()
-                  .child(neoBadge(`${d.id}`, ready ? t.done : t.blocked, "#0b0c12", { h: 18, px: 6, size: 9 }))
+                  .child(neoBadge(`${d.id}`, isPlanned ? t.raised : ready ? t.done : t.blocked, isPlanned ? t.done : "#0b0c12", { border: isPlanned ? t.done : "#05060a", h: 18, px: 6, size: 9 }))
                   .child(
                     div()
                       .text_size(10.5)
                       .font_bold()
-                      .text_color(ready ? t.done : t.foreground)
+                      .text_color(isPlanned ? t.done : ready ? t.done : t.foreground)
                       .truncate()
-                      .child(ready ? `Semua ${qs.length} jawaban siap dikirim!` : `${answered}/${qs.length} pertanyaan terjawab`)
+                      .child(
+                        isPlanned
+                          ? "Sudah dikirim & jadi tasks di Kanban!"
+                          : ready
+                            ? `Semua ${qs.length} jawaban siap dikirim!`
+                            : `${answered}/${qs.length} pertanyaan terjawab`
+                      )
                   )
               )
               .child(
                 h_flex()
                   .gap(6)
                   .flex_none()
-                  .when(!ready, (r) =>
+                  .when(isPlanned, (r) =>
+                    r.child(
+                      neoButton("disc-go-kanban", "LIHAT KANBAN", t, {
+                        solid: true,
+                        bg: t.done,
+                        fg: "#0b0c12",
+                        icon: "kanban",
+                        h: 28,
+                        px: 10,
+                        size: 9.5,
+                        onClick: () => switchCenterView("kanban-view"),
+                      })
+                    )
+                  )
+                  .when(!isPlanned && !ready, (r) =>
                     r.child(
                       neoButton("disc-pick-all-rec", "PILIH SEMUA REC", t, {
                         h: 28,
@@ -656,17 +698,19 @@ export function renderDiscussView(view, t) {
                       })
                     )
                   )
-                  .child(
-                    neoButton("disc-gen-imp", ready ? "KIRIM HASIL → /IMPROVEMENTS" : "PAKAI REC & /IMPROVEMENTS", t, {
-                      solid: true,
-                      bg: ready ? t.done : t.accent,
-                      fg: "#0b0c12",
-                      icon: "bolt",
-                      h: 28,
-                      px: 10,
-                      size: 9.5,
-                      onClick: () => triggerImprovementsForDiscussion(d, snapshot, merged),
-                    })
+                  .when(!isPlanned, (r) =>
+                    r.child(
+                      neoButton("disc-gen-imp", ready ? "KIRIM HASIL → /IMPROVEMENTS" : "PAKAI REC & /IMPROVEMENTS", t, {
+                        solid: true,
+                        bg: ready ? t.done : t.accent,
+                        fg: "#0b0c12",
+                        icon: "bolt",
+                        h: 28,
+                        px: 10,
+                        size: 9.5,
+                        onClick: () => triggerImprovementsForDiscussion(d, snapshot, merged),
+                      })
+                    )
                   )
               )
           );
