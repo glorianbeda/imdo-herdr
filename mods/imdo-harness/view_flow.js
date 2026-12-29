@@ -287,7 +287,7 @@ export function renderFlowView(view, t) {
                 .child(div().size(12).rounded(4).bg(selected.color).border_1().border_color("#05060a"))
                 .child(div().text_size(13).font_bold().text_color(t.foreground).child(`${selected.title} · ${selected.subtitle}`))
                 .child(neoBadge(smSel.label, smSel.color, smSel.ink, { h: 18, px: 6, size: 9 }))
-                .child(neoBadge(`WORKER: ${selWorker?.name ?? selected.worker}`, t.raised, t.foreground, { border: t.border, h: 18, px: 6, size: 9 }))
+                .child(neoBadge(`WORKER: ${selected.worker}`, t.raised, t.foreground, { border: t.border, h: 18, px: 6, size: 9 }))
             )
             .child(
               h_flex()

@@ -226,7 +226,7 @@ export function renderDashboard(view, t) {
                 )
             )
             .children(
-              merged.slice(0, 6).map((w) => {
+              merged.map((w) => {
                 const sm = statusMeta(w.status, t);
                 return h_flex()
                   .id(`dash-w-${w.id}`)
@@ -416,7 +416,10 @@ export function renderDashboard(view, t) {
             .children(
               pendingTasks.slice(0, 5).map((tk) => {
                 const sm = statusMeta(tk.status, t);
-                const worker = merged.find((w) => !w.unmanaged && w.track === tk.track) ?? merged[0];
+                const worker =
+                  merged.find((w) => !w.unmanaged && w.track === tk.track && w.status === "idle") ??
+                  merged.find((w) => !w.unmanaged && w.track === tk.track) ??
+                  merged[0];
                 return h_flex()
                   .px(7)
                   .py(5)

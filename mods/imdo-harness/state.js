@@ -13,11 +13,14 @@ export function bumpRev() {
 
 export function defaultWorkers() {
   return [
-    { id: "w-analyst", name: "Vex", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#a78bfa" },
-    { id: "w-fe-1", name: "Kael", role: "worker", track: "A", label: "Frontend Architect", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#22d3ee" },
-    { id: "w-be-1", name: "Nora", role: "worker", track: "B", label: "Backend Engineer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#facc15" },
+    { id: "w-analyst-1", name: "Dhisa", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#a78bfa" },
+    { id: "w-analyst-2", name: "Gendhis", role: "analyst", track: "discuss", label: "System Analyst", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#c084fc" },
+    { id: "w-fe-1", name: "Nanas", role: "worker", track: "A", label: "Frontend Architect", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#22d3ee" },
+    { id: "w-fe-2", name: "Kael", role: "worker", track: "A", label: "UI Engineer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#38bdf8" },
+    { id: "w-be-1", name: "Glo", role: "worker", track: "B", label: "Backend Architect", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#facc15" },
+    { id: "w-be-2", name: "Bima", role: "worker", track: "B", label: "API Engineer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#fb923c" },
     { id: "w-verify-1", name: "Raka", role: "verifier", track: "C", label: "Lead Verifier", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#fb7185" },
-    { id: "w-deployer", name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#a3e635" },
+    { id: "w-deployer-1", name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"], status: "idle", current_task: null, current_title: null, terminal: null, color: "#a3e635" },
   ];
 }
 
@@ -464,11 +467,14 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
   const trackBDone = tB.filter((t) => t.status === "completed").length;
   const trackCDone = tC.filter((t) => t.status === "completed").length;
 
-  const analystW = mergedWorkers.find((w) => w.role === "analyst");
-  const feW = mergedWorkers.find((w) => w.track === "A");
-  const beW = mergedWorkers.find((w) => w.track === "B");
-  const verW = mergedWorkers.find((w) => w.track === "C");
-  const depW = mergedWorkers.find((w) => w.role === "deployer");
+  const analysts = mergedWorkers.filter((w) => w.role === "analyst");
+  const feWorkers = mergedWorkers.filter((w) => !w.unmanaged && w.track === "A");
+  const beWorkers = mergedWorkers.filter((w) => !w.unmanaged && w.track === "B");
+  const verWorkers = mergedWorkers.filter((w) => !w.unmanaged && w.track === "C");
+  const depWorkers = mergedWorkers.filter((w) => w.role === "deployer");
+  const namesOf = (list, fallback) => (list.length > 0 ? list.map((w) => w.name).join(", ") : fallback);
+  const anyWorking = (list) => list.some((w) => w.status === "working" || w.status === "in_progress");
+  const primaryOf = (list) => list.find((w) => w.status === "working") ?? list[0] ?? null;
 
   const allDone = tasks.length > 0 && tasks.every((t) => t.status === "completed");
 
@@ -486,10 +492,10 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
     {
       id: "discuss",
       title: "System Analyst",
-      subtitle: "/discuss",
-      worker: analystW?.name ?? "Vex",
-      terminal: analystW?.terminal ?? null,
-      status: analystW?.status === "working" ? "working" : (discussingNotes.length > 0 || awaitingDiscs.length > 0) ? "blocked" : discs.length > 0 ? "done" : "idle",
+      subtitle: `/discuss · ${analysts.length || 2}x`,
+      worker: namesOf(analysts, "Dhisa, Gendhis"),
+      terminal: primaryOf(analysts)?.terminal ?? null,
+      status: anyWorking(analysts) ? "working" : (discussingNotes.length > 0 || awaitingDiscs.length > 0) ? "blocked" : discs.length > 0 ? "done" : "idle",
       metric: `${discs.length} topics`,
       col: 1, row: 1,
       color: "#a78bfa",
@@ -508,7 +514,7 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
       id: "planner",
       title: "PRD Planner",
       subtitle: "/improvements",
-      worker: analystW?.name ?? "Vex",
+      worker: namesOf(analysts, "Dhisa, Gendhis"),
       status: decidedDiscs.length > 0 ? "pending" : tasks.length > 0 ? "done" : statePipe.planner ?? "idle",
       metric: `${tasks.length} tasks`,
       col: 3, row: 1,
@@ -517,10 +523,10 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
     {
       id: "track_a",
       title: "Frontend (A)",
-      subtitle: "Track A · /do",
-      worker: feW?.name ?? "Kael",
-      terminal: feW?.terminal ?? null,
-      status: feW?.status === "working" ? "working" : trackStatus(tA, statePipe.track_a),
+      subtitle: `Track A · ${feWorkers.length || 2}x`,
+      worker: namesOf(feWorkers, "Nanas, Kael"),
+      terminal: primaryOf(feWorkers)?.terminal ?? null,
+      status: anyWorking(feWorkers) ? "working" : trackStatus(tA, statePipe.track_a),
       metric: `${trackADone}/${tA.length} done`,
       col: 4, row: 0,
       color: "#22d3ee",
@@ -528,10 +534,10 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
     {
       id: "track_b",
       title: "Backend (B)",
-      subtitle: "Track B · /do",
-      worker: beW?.name ?? "Nora",
-      terminal: beW?.terminal ?? null,
-      status: beW?.status === "working" ? "working" : trackStatus(tB, statePipe.track_b),
+      subtitle: `Track B · ${beWorkers.length || 2}x`,
+      worker: namesOf(beWorkers, "Glo, Bima"),
+      terminal: primaryOf(beWorkers)?.terminal ?? null,
+      status: anyWorking(beWorkers) ? "working" : trackStatus(tB, statePipe.track_b),
       metric: `${trackBDone}/${tB.length} done`,
       col: 4, row: 2,
       color: "#facc15",
@@ -540,9 +546,9 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
       id: "track_c",
       title: "Verifier (C)",
       subtitle: "E2E & Cleanup",
-      worker: verW?.name ?? "Raka",
-      terminal: verW?.terminal ?? null,
-      status: verW?.status === "working" ? "working" : trackStatus(tC, statePipe.track_c),
+      worker: namesOf(verWorkers, "Raka"),
+      terminal: primaryOf(verWorkers)?.terminal ?? null,
+      status: anyWorking(verWorkers) ? "working" : trackStatus(tC, statePipe.track_c),
       metric: `${trackCDone}/${tC.length} done`,
       col: 5, row: 1,
       color: "#fb7185",
@@ -551,9 +557,9 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
       id: "deployer",
       title: "Deployer",
       subtitle: "/release-publish",
-      worker: depW?.name ?? "Sora",
-      terminal: depW?.terminal ?? null,
-      status: depW?.status === "working" ? "working" : allDone ? "pending" : (snapshot?.state?.releases?.length > 0 ? "done" : "idle"),
+      worker: namesOf(depWorkers, "Sora"),
+      terminal: primaryOf(depWorkers)?.terminal ?? null,
+      status: anyWorking(depWorkers) ? "working" : allDone ? "pending" : (snapshot?.state?.releases?.length > 0 ? "done" : "idle"),
       metric: snapshot?.state?.current_version ?? "v0.1.0",
       col: 6, row: 1,
       color: "#a3e635",

@@ -162,13 +162,12 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
   const used = new Set();
   for (const task of pending) {
     const candidate = mergedWorkers.find(
-      (w) => !w.unmanaged && !used.has(w.id) && w.status !== "working" && (w.track === task.track || (task.track === "C" && w.role === "verifier"))
+      (w) => !w.unmanaged && !used.has(w.id) && w.status !== "working" && w.status !== "blocked" && (w.track === task.track || (task.track === "C" && w.role === "verifier"))
     );
     if (!candidate) continue;
     used.add(candidate.id);
-    await sendTaskToWorker(candidate, task, snapshot);
-    dispatched += 1;
-    if (dispatched >= 2) break; // Respect dual-track batching
+    const ok = await sendTaskToWorker(candidate, task, snapshot);
+    if (ok) dispatched += 1;
   }
   if (dispatched === 0) {
     notify({ title: "No idle matching worker", body: "Tambah worker baru atau tunggu worker aktif selesai.", level: "warning", timeout: 3200 });
@@ -228,8 +227,13 @@ export async function selectDiscussionOption(discId, questionId, optionKey, snap
   }
 }
 
+function pickIdleWorker(mergedWorkers, predicate, fallback) {
+  const pool = mergedWorkers.filter((w) => !w.unmanaged && predicate(w));
+  return pool.find((w) => w.status === "idle") ?? pool.find((w) => w.status !== "working" && w.status !== "blocked") ?? pool[0] ?? fallback;
+}
+
 export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
-  const analyst = mergedWorkers.find((w) => w.role === "analyst") ?? { name: "Vex", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] };
+  const analyst = pickIdleWorker(mergedWorkers, (w) => w.role === "analyst", { name: "Dhisa", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] });
   const notes = (snapshot.notes ?? []).map((n) =>
     n.id === note.id ? { ...n, status: "discussing", updated_at: new Date().toISOString() } : n
   );
@@ -239,7 +243,7 @@ export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
 }
 
 export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWorkers) {
-  const analyst = mergedWorkers.find((w) => w.role === "analyst") ?? { name: "Vex", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] };
+  const analyst = pickIdleWorker(mergedWorkers, (w) => w.role === "analyst", { name: "Dhisa", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] });
   const summaryChoices = (disc.questions ?? []).map((q) => `${q.id}=${q.selected || "recommended"}`).join(", ");
   const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan user: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C.`;
   setShared(SELECTED_DISC_KEY, disc.id);
@@ -247,7 +251,7 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
 }
 
 export async function triggerDeploy(mode, snapshot, mergedWorkers) {
-  const deployer = mergedWorkers.find((w) => w.role === "deployer") ?? { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] };
+  const deployer = pickIdleWorker(mergedWorkers, (w) => w.role === "deployer", { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] });
   const cmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
   const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, update CHANGELOG.md, bersihkan docs/improvements/ (JANGAN hapus .imdo/notes.json aktif), sinkronkan versi ke .imdo/state.json.`;
   await spawnWorkerSession(deployer, prompt, snapshot, { scope: "deploy" });

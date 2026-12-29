@@ -49,7 +49,10 @@ function columnShell(title, count, color, t, children) {
 function taskCard(tk, t, snapshot, merged) {
   const sm = statusMeta(tk.status, t);
   const trackCol = tk.track === "A" ? "#22d3ee" : tk.track === "B" ? "#facc15" : "#fb7185";
-  const matchWorker = merged.find((w) => !w.unmanaged && w.track === tk.track) ?? merged[0];
+  const matchWorker =
+    merged.find((w) => !w.unmanaged && w.track === tk.track && w.status === "idle") ??
+    merged.find((w) => !w.unmanaged && w.track === tk.track) ??
+    merged[0];
 
   return neoCard(t, { bg: t.canvas, borderColor: tk.status === "in_progress" ? t.working : t.border, pad: 8, gap: 5, radius: 10 })
     .child(
