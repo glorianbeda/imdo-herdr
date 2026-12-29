@@ -370,15 +370,21 @@ export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
 
 export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWorkers) {
   const analyst = pickIdleWorker(mergedWorkers, (w) => w.role === "analyst", { name: "Dhisa", role: "analyst", track: "discuss", label: "Lead Analyst", command: ["agy"] });
-  const summaryChoices = (disc.questions ?? []).map((q) => `${q.id}=${q.selected || "recommended"}`).join(", ");
-  const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan user: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C.`;
+  const summaryChoices = (disc.questions ?? [])
+    .map((q) => {
+      const selKey = q.selected || (q.options ?? []).find((o) => o.recommended)?.key || "A";
+      const selOpt = (q.options ?? []).find((o) => o.key === selKey);
+      return `${q.id}=${selKey}${selOpt ? ` (${selOpt.label})` : ""}`;
+    })
+    .join("; ");
+  const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan final user dari UI: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C sesuai seluruh pilihan user.`;
   setShared(SELECTED_DISC_KEY, disc.id);
   await spawnWorkerSession(analyst, prompt, snapshot, {
     scope: "discuss",
     logKind: "discuss",
     node: "planner",
     taskId: disc.id,
-    summary: `Generate /improvements from ${disc.id}: ${disc.topic}`,
+    summary: `Sent ${disc.id} decisions to /improvements: ${disc.topic}`,
   });
 }
 
