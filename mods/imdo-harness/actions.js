@@ -32,20 +32,28 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
   const baseArgv = Array.isArray(worker.command) && worker.command.length > 0 ? [...worker.command] : ["agy"];
   const chosenModel = opts.model || resolveModelForTrack(opts.scope || worker.track);
   const isAgy = baseArgv[0] === "agy" || String(baseArgv[0]).endsWith("/agy");
-  const argv = isAgy && chosenModel && !baseArgv.includes("--model")
-    ? [...baseArgv, "--model", chosenModel]
-    : baseArgv;
+  const prompt = (taskPrompt ?? "").trim();
+
+  const argv = [...baseArgv];
+  if (isAgy && chosenModel && !argv.includes("--model")) {
+    argv.push("--model", chosenModel);
+  }
+  // agy requires -i/--prompt-interactive for an initial interactive prompt; positional args error out.
+  if (isAgy && prompt) {
+    argv.push("-i", prompt);
+  }
+
   run("tab.new", {
     name: tabName,
     folder,
     argv,
-    task: taskPrompt || undefined,
+    ...(isAgy || !prompt ? {} : { task: prompt }),
     focus: true,
   });
   switchCenterView("terminal-view");
   notify({
     title: `Dispatched to ${worker.name} (${shortModelLabel(chosenModel)})`,
-    body: taskPrompt ? taskPrompt.slice(0, 80) : `Started ${worker.label || worker.role}`,
+    body: prompt ? prompt.slice(0, 80) : `Started ${worker.label || worker.role}`,
     level: "info",
     timeout: 3200,
   });
