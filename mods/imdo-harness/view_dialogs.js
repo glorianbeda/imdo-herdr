@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine } from "./quota.js";
 
@@ -562,6 +562,8 @@ export function renderDialog(view, t) {
       );
   }
 
+  const isEditNote = kind === "edit_note";
+  const targetNote = isEditNote ? (p?.note ?? null) : null;
   let saving = false;
   const submitNote = (cx) => {
     if (saving) return;
@@ -570,12 +572,16 @@ export function renderDialog(view, t) {
     if (!title.trim() && !body.trim()) return;
     saving = true;
     cx.spawn(async () => {
-      await addRawNote({ title, body, priority: view.notePriority }, view.snapshot);
-      clearNoteDraft();
+      if (isEditNote && targetNote) {
+        await updateNote(targetNote.id, { title, body, priority: view.notePriority }, view.snapshot);
+      } else {
+        await addRawNote({ title, body, priority: view.notePriority }, view.snapshot);
+        clearNoteDraft();
+      }
       close();
     });
   };
-  const draftExists = hasNoteDraft();
+  const draftExists = !isEditNote && hasNoteDraft();
 
   return v_flex()
     .id("dlg-note-root")
@@ -605,8 +611,8 @@ export function renderDialog(view, t) {
             .items_center()
             .gap(8)
             .child(icon("notes", 18, t.accent))
-            .child(div().text_size(16).font_bold().text_color(t.foreground).child("TAMBAH RAW NOTE"))
-            .child(neoBadge("/notes", t.accent, "#0b0c12", { h: 20, px: 7, size: 9.5 }))
+            .child(div().text_size(16).font_bold().text_color(t.foreground).child(isEditNote ? `EDIT NOTE · ${targetNote?.id ?? ""}` : "TAMBAH RAW NOTE"))
+            .child(neoBadge(isEditNote ? "RAW" : "/notes", isEditNote ? t.blocked : t.accent, "#0b0c12", { h: 20, px: 7, size: 9.5 }))
             .when(draftExists, (el) => el.child(neoBadge("DRAFT TERSIMPAN", t.blocked, "#0b0c12", { h: 20, px: 7, size: 8.5 })))
         )
         .child(
@@ -717,7 +723,7 @@ export function renderDialog(view, t) {
                   .cursor_pointer()
                   .on_click((_e, cx) => {
                     view.notePriority = pr;
-                    saveNoteDraft({ priority: pr });
+                    if (!isEditNote) saveNoteDraft({ priority: pr });
                     cx.notify();
                   })
                   .child(pr.toUpperCase());
@@ -727,9 +733,9 @@ export function renderDialog(view, t) {
         .child(
           h_flex()
             .gap(10)
-            .child(neoButton("dlg-cancel-n", "SIMPAN DRAFT & TUTUP", t, { h: 36, px: 14, size: 10.5, onClick: close }))
+            .child(neoButton("dlg-cancel-n", isEditNote ? "BATAL" : "SIMPAN DRAFT & TUTUP", t, { h: 36, px: 14, size: 10.5, onClick: close }))
             .child(
-              neoButton("dlg-save-n", "SIMPAN NOTE", t, {
+              neoButton("dlg-save-n", isEditNote ? "SIMPAN PERUBAHAN" : "SIMPAN NOTE", t, {
                 solid: true,
                 bg: t.solid,
                 fg: t.solid_foreground,

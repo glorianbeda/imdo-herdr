@@ -90,7 +90,7 @@ export function renderDiscussView(view, t) {
         )
         // Full-height button to open spacious Add Note modal (almost full screen)
         .child(
-          neoButton("notes-open-composer", "+ TAMBAH NOTE BARU", t, {
+          neoButton("notes-open-composer", "TAMBAH NOTE BARU", t, {
             solid: true,
             bg: t.solid,
             fg: t.solid_foreground,
@@ -178,7 +178,7 @@ export function renderDiscussView(view, t) {
                           .when(isDecided, (el) =>
                             el.child(neoBadge("SIAP KIRIM", t.done, "#0b0c12", { h: 16, px: 5, size: 8 }))
                           )
-                          .when(!linkedDisc, (el) =>
+                          .when(!linkedDisc && !isPlanned, (el) =>
                             el.child(neoBadge(n.status === "discussing" ? "MENUNGGU" : sm.label, n.status === "discussing" ? t.working : sm.color, sm.ink, { h: 16, px: 5, size: 8 }))
                           )
                       )
@@ -202,19 +202,39 @@ export function renderDiscussView(view, t) {
                       .gap(5)
                       .pt(2)
                       .when(n.status === "raw" && !discId, (el) =>
-                        el.child(
-                          neoButton(`ndisc-${n.id}`, "SEND TO /DISCUSS", t, {
-                            solid: true,
-                            bg: t.accent,
-                            fg: "#0b0c12",
-                            h: 23,
-                            size: 9,
-                            onClick: (_e, cx) => {
-                              cx.stop_propagation();
-                              triggerDiscussForNote(n, snapshot, merged);
-                            },
-                          })
-                        )
+                        el
+                          .child(
+                            neoButton(`nedit-${n.id}`, "EDIT", t, {
+                              h: 23,
+                              px: 9,
+                              size: 9,
+                              tooltip: `Edit catatan mentah ${n.id}`,
+                              onClick: (_e, cx) => {
+                                cx.stop_propagation();
+                                openOverlay({
+                                  mod: "imdo-harness",
+                                  kind: "dialog",
+                                  modal: true,
+                                  width: 0.84,
+                                  height: 0.78,
+                                  props: { role: "dialog", kind: "edit_note", note: n },
+                                });
+                              },
+                            })
+                          )
+                          .child(
+                            neoButton(`ndisc-${n.id}`, "SEND TO /DISCUSS", t, {
+                              solid: true,
+                              bg: t.accent,
+                              fg: "#0b0c12",
+                              h: 23,
+                              size: 9,
+                              onClick: (_e, cx) => {
+                                cx.stop_propagation();
+                                triggerDiscussForNote(n, snapshot, merged);
+                              },
+                            })
+                          )
                       )
                       .when(n.status === "discussing" && !discId, (el) =>
                         el
@@ -469,6 +489,24 @@ export function renderDiscussView(view, t) {
                   .child(
                     h_flex()
                       .gap(8)
+                      .when(selectedNote.status === "raw", (el) =>
+                        el.child(
+                          neoButton("sel-note-edit", "EDIT NOTE", t, {
+                            h: 30,
+                            px: 12,
+                            size: 10,
+                            onClick: () =>
+                              openOverlay({
+                                mod: "imdo-harness",
+                                kind: "dialog",
+                                modal: true,
+                                width: 0.84,
+                                height: 0.78,
+                                props: { role: "dialog", kind: "edit_note", note: selectedNote },
+                              }),
+                          })
+                        )
+                      )
                       .child(
                         neoButton("sel-note-go-disc", selectedNote.status === "discussing" ? "RETRY /DISCUSS" : "SEND TO /DISCUSS", t, {
                           solid: true,

@@ -586,6 +586,31 @@ export async function addRawNote({ title, body, priority = "med" }, snapshot) {
   return next;
 }
 
+export async function updateNote(noteId, { title, body, priority = "med" }, snapshot) {
+  const now = new Date().toISOString();
+  const nextTitle = title.trim() || body.trim().slice(0, 60);
+  const nextBody = body.trim() || title.trim();
+  const notes = (snapshot.notes ?? []).map((n) =>
+    n.id === noteId
+      ? { ...n, title: nextTitle, body: nextBody, priority, updated_at: now }
+      : n
+  );
+  snapshot.notes = notes;
+  await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+  await appendEvent(
+    {
+      kind: "note",
+      worker: "User",
+      task: noteId,
+      status: "ok",
+      message: `Edited note ${noteId}: ${nextTitle}`,
+      prompt: nextBody,
+    },
+    snapshot
+  );
+  notify({ title: `Note ${noteId} updated`, body: nextTitle, level: "success", timeout: 2200 });
+}
+
 export async function deleteNote(noteId, snapshot) {
   const notes = (snapshot.notes ?? []).filter((n) => n.id !== noteId);
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);

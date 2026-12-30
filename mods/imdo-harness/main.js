@@ -39,16 +39,18 @@ export default class ImdoHarness extends View {
 
     if (this.role === "dialog") {
       const kind = props()?.kind ?? "add_note";
+      const isEditNote = kind === "edit_note";
+      const editNoteObj = isEditNote ? (props()?.note ?? null) : null;
       const draft = getNoteDraft();
       const targetW = props()?.worker ?? null;
-      this.notePriority = draft.priority || "med";
+      this.notePriority = isEditNote ? (editNoteObj?.priority || "med") : (draft.priority || "med");
       this.noteTitleInput = InputState.new({
         placeholder: "Contoh: Animasi shuffle kartu lebih halus...",
-        value: draft.title || "",
+        value: isEditNote ? (editNoteObj?.title ?? "") : (draft.title || ""),
       });
       this.noteBodyInput = TextareaState.new({
         placeholder: "Tulis catatan mentah atau ide perbaikan selengkapnya...\n(Shift+Enter untuk baris baru, Ctrl+Enter untuk simpan)",
-        value: draft.body || "",
+        value: isEditNote ? (editNoteObj?.body ?? "") : (draft.body || ""),
         rows: 12,
       });
       this.dlgName = InputState.new({
@@ -63,20 +65,22 @@ export default class ImdoHarness extends View {
       this.dlgDirInput = InputState.new({ placeholder: "/home/gbeda/Development/my-project" });
       this.dlgModelScope = props()?.scope ?? "default";
 
-      if (kind === "add_note") {
-        // Persist draft automatically on every keystroke so closing the modal NEVER loses your work!
-        this.noteTitleInput.on("change", () => {
-          saveNoteDraft({ title: this.noteTitleInput.value() });
-        });
-        this.noteBodyInput.on("change", () => {
-          saveNoteDraft({ body: this.noteBodyInput.value() });
-        });
+      if (kind === "add_note" || isEditNote) {
+        if (!isEditNote) {
+          // Persist draft automatically on every keystroke so closing the modal NEVER loses your work!
+          this.noteTitleInput.on("change", () => {
+            saveNoteDraft({ title: this.noteTitleInput.value() });
+          });
+          this.noteBodyInput.on("change", () => {
+            saveNoteDraft({ body: this.noteBodyInput.value() });
+          });
+        }
         this.noteTitleInput.on("submit", (_e, cx) => {
           this.noteBodyInput.focus();
           cx.notify();
         });
         // IMPORTANT: Do NOT bind noteBodyInput.on("submit") — GPUI Textarea fires it on Shift+Enter and closed the modal!
-        if (draft.title && !draft.body) this.noteBodyInput.focus();
+        if (isEditNote || (draft.title && !draft.body)) this.noteBodyInput.focus();
         else this.noteTitleInput.focus();
       }
     }
