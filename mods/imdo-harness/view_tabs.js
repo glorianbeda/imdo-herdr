@@ -143,9 +143,11 @@ export function renderTabsBar(view, t) {
             icon: "plus",
             h: 26,
             px: 7,
-            tooltip: "New terminal tab",
+            tooltip: "New terminal tab in active project directory",
             onClick: () => {
-              run("tab.new", {});
+              const info = view.snapshot?.info;
+              const targetFolder = String(info?.remote ? (info?.remoteFolder || "") : (info?.dir || "")).trim().replace(/\/+$/, "");
+              run("tab.new", targetFolder ? { folder: targetFolder } : {});
               switchCenterView("terminal-view");
             },
           }).on_mouse_down("left", (_e, cx) => cx.stop_propagation())

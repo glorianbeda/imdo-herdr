@@ -190,14 +190,17 @@ function renderSwitchDir(view, t, close) {
     const matchSp = spList.find(
       (s) => (s.machine ?? null) === activeMachine && String(s.folder ?? "").trim().replace(/\/+$/, "") === clean
     );
+    const parts = clean.split("/").filter(Boolean);
+    const baseName = parts[parts.length - 1] || clean;
+    setShared(CUSTOM_DIR_KEY, "");
     if (matchSp) {
-      setShared(CUSTOM_DIR_KEY, "");
       run("space.select", { id: matchSp.id });
     } else {
-      setShared(CUSTOM_DIR_KEY, clean);
+      // Open a real Space in that folder (local or remote!) so the terminal prompt actually switches directory too!
+      run("space.new", { name: baseName, folder: clean, machine: activeMachine ?? "" });
     }
     bumpRev();
-    notify({ title: `Directory switched (${machLabel})`, body: clean, level: "success", timeout: 2400 });
+    notify({ title: `Switched to ${baseName} (${machLabel})`, body: clean, level: "success", timeout: 2400 });
     close();
   };
 
@@ -440,18 +443,34 @@ function renderSwitchDir(view, t, close) {
           .items_center()
           .justify_between()
           .gap(8)
-          .child(div().text_size(10).text_color(t.blocked).truncate().child(`Override: ${curCustom}`))
+          .child(div().text_size(10).text_color(t.blocked).truncate().flex_1().child(`Override: ${curCustom}`))
           .child(
-            neoButton("dlg-dir-reset", "Follow Pane", t, {
-              h: 20,
-              px: 7,
-              size: 8.5,
-              onClick: () => {
-                setShared(CUSTOM_DIR_KEY, "");
-                bumpRev();
-                close();
-              },
-            })
+            h_flex()
+              .gap(4)
+              .flex_none()
+              .child(
+                neoButton("dlg-dir-open-space", "OPEN SPACE", t, {
+                  solid: true,
+                  bg: t.blocked,
+                  fg: "#0b0c12",
+                  h: 20,
+                  px: 7,
+                  size: 8.5,
+                  onClick: () => applySelectedDir(curCustom),
+                })
+              )
+              .child(
+                neoButton("dlg-dir-reset", "Follow Pane", t, {
+                  h: 20,
+                  px: 7,
+                  size: 8.5,
+                  onClick: () => {
+                    setShared(CUSTOM_DIR_KEY, "");
+                    bumpRev();
+                    close();
+                  },
+                })
+              )
           )
       )
     )
