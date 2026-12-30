@@ -311,6 +311,38 @@ export function renderDiscussView(view, t) {
                       )
                       .when(Boolean(discId), (el) =>
                         el
+                          .flex_wrap()
+                          .child(
+                            neoButton(`nedit2-${n.id}`, "EDIT", t, {
+                              h: 22,
+                              px: 7,
+                              size: 8.5,
+                              tooltip: `Edit teks atau gambar note ${n.id}`,
+                              onClick: (_e, cx) => {
+                                cx.stop_propagation();
+                                openOverlay({
+                                  mod: "imdo-harness",
+                                  kind: "dialog",
+                                  modal: true,
+                                  width: 0.84,
+                                  height: 0.78,
+                                  props: { role: "dialog", kind: "edit_note", note: n },
+                                });
+                              },
+                            })
+                          )
+                          .child(
+                            neoButton(`nroll-${n.id}`, "ROLLBACK", t, {
+                              h: 22,
+                              px: 7,
+                              size: 8.5,
+                              tooltip: `Rollback ${n.id} ke RAW & hapus diskusi lama agar bisa diedit lalu /discuss ulang`,
+                              onClick: (_e, cx) => {
+                                cx.stop_propagation();
+                                resetNoteToRaw(n.id, snapshot);
+                              },
+                            })
+                          )
                           .child(
                             neoButton(`nretry2-${n.id}`, "RETRY", t, {
                               icon: "refresh",
@@ -596,7 +628,24 @@ export function renderDiscussView(view, t) {
                             .child(neoBadge(d.id, t.accent, "#0b0c12", { h: 18, px: 6, size: 9.5 }))
                             .child(div().text_size(12.5).font_bold().text_color(t.foreground).truncate().child(d.topic))
                         )
-                        .child(neoBadge(`${answered}/${qs.length} DIJAWAB`, ready ? t.done : t.blocked, "#0b0c12", { h: 18, px: 6, size: 8.5 }))
+                        .child(
+                          h_flex()
+                            .gap(5)
+                            .items_center()
+                            .flex_none()
+                            .when(Boolean(d.note_id || notes.some((x) => x.id === d.id)), (r) =>
+                              r.child(
+                                neoButton(`droll-${d.id}`, "ROLLBACK", t, {
+                                  h: 20,
+                                  px: 7,
+                                  size: 8,
+                                  tooltip: `Rollback ${d.note_id || d.id} ke RAW untuk diedit & /discuss ulang`,
+                                  onClick: () => resetNoteToRaw(d.note_id || d.id, snapshot),
+                                })
+                              )
+                            )
+                            .child(neoBadge(`${answered}/${qs.length} DIJAWAB`, ready ? t.done : t.blocked, "#0b0c12", { h: 18, px: 6, size: 8.5 }))
+                        )
                     )
                     .child(div().text_size(10.5).text_color(t.muted).child(d.summary || ""))
                 )

@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, exec, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg, pickImagesForNote, pasteImageFromClipboard, retryUploadAttachment, openAttachmentLocal } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, clearEditNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg, pickImagesForNote, pasteImageFromClipboard, retryUploadAttachment, openAttachmentLocal } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev, machineAlias } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
@@ -1199,7 +1199,13 @@ function renderConfirmDeployDialog(view, t, close) {
 export function renderDialog(view, t) {
   const p = props();
   const kind = p?.kind ?? "add_note";
-  const close = () => p?.overlay && closeOverlay(p.overlay);
+  const close = () => {
+    // Always flush any unsaved note edits before closing (protects against Esc / X / Cancel data loss!).
+    if (view.flushNoteDraft && (kind === "add_note" || kind === "edit_note")) {
+      view.flushNoteDraft();
+    }
+    if (p?.overlay) closeOverlay(p.overlay);
+  };
 
   if (kind === "account") return renderAccountDialog(t, close);
   if (kind === "confirm_deploy") return renderConfirmDeployDialog(view, t, close);
@@ -1342,11 +1348,13 @@ export function renderDialog(view, t) {
     cx.spawn(async () => {
       if (isEditNote && targetNote) {
         await updateNote(targetNote.id, { title, body, priority: view.notePriority, attachments }, view.snapshot);
+        clearEditNoteDraft(targetNote.id);
       } else {
         await addRawNote({ title, body, priority: view.notePriority, attachments }, view.snapshot);
         clearNoteDraft();
       }
-      close();
+      view.flushNoteDraft = null; // Don't re-save draft after successful submit!
+      if (p?.overlay) closeOverlay(p.overlay);
     });
   };
   const draftExists = !isEditNote && hasNoteDraft();
@@ -1371,18 +1379,24 @@ export function renderDialog(view, t) {
     const now = Date.now();
     if (view.noteUploading || now - (view.lastPasteTriggerAt ?? 0) < 400) return;
     view.lastPasteTriggerAt = now;
-    view.noteUploading = true;
-    cx.notify();
+    // Only flip noteUploading/notify upfront for explicit button clicks; silent Ctrl+V avoids flashing/re-rendering during text paste!
+    if (!silentIfNoImage) {
+      view.noteUploading = true;
+      cx.notify();
+    }
     cx.spawn(async (cx) => {
       try {
         const res = await pasteImageFromClipboard(view.snapshot, { silentIfNoImage });
         if (res?.ok && res.attachment) {
           view.noteAttachments = [...(view.noteAttachments ?? []), res.attachment];
           if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+          cx.notify();
         }
       } finally {
-        view.noteUploading = false;
-        cx.notify();
+        if (!silentIfNoImage) {
+          view.noteUploading = false;
+          cx.notify();
+        }
       }
     });
   };
@@ -1396,6 +1410,10 @@ export function renderDialog(view, t) {
     .gap(12)
     .on_key_down((e, cx) => {
       const k = String(e.key ?? "").toLowerCase();
+      if (k === "escape") {
+        view.flushNoteDraft?.();
+        return;
+      }
       // Shift+Enter ALWAYS keeps the modal open & adds a newline inside Textarea!
       if (k === "enter" && e.modifiers?.shift) return;
       // Ctrl+Enter / Cmd+Enter saves cleanly from anywhere inside the modal.

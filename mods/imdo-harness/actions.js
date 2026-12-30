@@ -124,6 +124,25 @@ export function hasNoteDraft() {
   return Boolean(d.title.trim() || d.body.trim() || (Array.isArray(d.attachments) && d.attachments.length > 0));
 }
 
+export function getEditNoteDraft(noteId) {
+  if (!noteId) return null;
+  const key = `imdo.editDraft.${noteId}`;
+  const d = shared(key);
+  return d && typeof d === "object" ? d : null;
+}
+
+export function saveEditNoteDraft(noteId, patch) {
+  if (!noteId) return;
+  const key = `imdo.editDraft.${noteId}`;
+  const cur = getEditNoteDraft(noteId) ?? {};
+  setShared(key, { ...cur, ...patch, updatedAt: Date.now() });
+}
+
+export function clearEditNoteDraft(noteId) {
+  if (!noteId) return;
+  setShared(`imdo.editDraft.${noteId}`, null);
+}
+
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)$/i;
 
 function localAttachmentsDir(snapshot) {
@@ -1282,41 +1301,52 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
   const awaitingUser = (snapshot.discussions ?? []).filter((d) => (d.questions ?? []).some((q) => !q.selected));
   const rawNotes = (snapshot.notes ?? []).filter((n) => n.status === "raw");
 
-  // Auto-assign ONLY runs ready executable tasks (never items waiting for user answers, blocked, stale, or synthetic claims!).
-  const blockedOrStale = (snapshot.tasks ?? []).filter((t) => t.status === "blocked" || t.status === "interrupted" || t.staleLock);
+  if (snapshot?.scanOffline) {
+    notify({ title: "Auto-assign dilewati", body: "Koneksi ke project terputus — tidak auto-assign dari cache offline.", level: "warning", timeout: 4500 });
+    return 0;
+  }
+
+  // Auto-assign runs ready pending tasks AND directly retries/resumes resumable BLOCKED / INTERRUPTED / STALE tasks!
+  // (Still skips items waiting for user answers in /discuss and synthetic tracker/worker ghosts.)
+  const isResumableBlocked = (t) =>
+    !t.synthetic && (t.status === "blocked" || t.status === "interrupted" || Boolean(t.staleLock));
+  const blockedAll = (snapshot.tasks ?? []).filter(isResumableBlocked);
   const abOpenTasks = (snapshot.tasks ?? []).filter((x) => (x.track === "A" || x.track === "B") && x.status !== "completed" && x.status !== "removed");
-  const cWaiting = (snapshot.tasks ?? []).filter((t) => t.track === "C" && t.status === "pending" && !t.synthetic);
-  const pending = (snapshot.tasks ?? []).filter((t) => {
-    if (t.status !== "pending" || (t.locked && !t.staleLock) || t.synthetic) return false;
+  const cWaiting = (snapshot.tasks ?? []).filter((t) => t.track === "C" && t.status !== "completed" && t.status !== "removed" && !t.synthetic);
+
+  const resumableBlocked = blockedAll.filter((t) => {
+    // Prioritize Track A/B blockers before Track C verification!
+    if (t.track === "C" && abOpenTasks.length > 0) return false;
+    return true;
+  });
+  const pendingReady = (snapshot.tasks ?? []).filter((t) => {
+    if (t.status !== "pending" || (t.locked && !t.staleLock) || t.synthetic || isResumableBlocked(t)) return false;
     // Skip Track C until all Track A & B tasks of the same run are completed!
     if (t.track === "C" && abOpenTasks.length > 0) return false;
     return true;
   });
+  const queue = [...resumableBlocked, ...pendingReady];
 
-  if (pending.length === 0) {
+  if (queue.length === 0) {
     const waitingMsg =
-      snapshot?.scanOffline
-        ? "Koneksi ke project terputus — tidak auto-assign dari cache offline."
-        : cWaiting.length > 0 && abOpenTasks.length > 0
-          ? `Track C menunggu Track A/B selesai: ${abOpenTasks.slice(0, 4).map((x) => `${x.id}${x.staleWorker ? ` (${x.staleWorker})` : ""}`).join(", ")}.`
-          : blockedOrStale.length > 0
-            ? `${blockedOrStale.length} task masih BLOCKED/TERPUTUS (${blockedOrStale.slice(0, 3).map((x) => x.id).join(", ")}) — cek & resume/lepas di Kanban.`
-            : awaitingUser.length > 0
-              ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
-              : rawNotes.length > 0
-                ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
-                : "Tidak ada task pending siap jalan.";
-    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: blockedOrStale.length > 0 || abOpenTasks.length > 0 || snapshot?.scanOffline ? "warning" : "info", timeout: 4800 });
+      cWaiting.length > 0 && abOpenTasks.length > 0
+        ? `Track C menunggu Track A/B selesai: ${abOpenTasks.slice(0, 4).map((x) => `${x.id}${x.staleWorker ? ` (${x.staleWorker})` : ""}`).join(", ")}.`
+        : awaitingUser.length > 0
+          ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
+          : rawNotes.length > 0
+            ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
+            : "Tidak ada task pending/blocked siap jalan.";
+    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: abOpenTasks.length > 0 ? "warning" : "info", timeout: 4800 });
     return 0;
   }
 
   if (!qCheck.ok) {
-    for (const tk of pending.slice(0, 4)) {
+    for (const tk of queue.slice(0, 4)) {
       enqueueRetry({
         taskId: tk.id,
         title: tk.title,
         track: tk.track,
-        worker: null,
+        worker: tk.claimWorker || tk.staleWorker || null,
         machine: targetMachine ?? "local",
         resetTime: qCheck.resetTime,
         window: qCheck.window,
@@ -1325,7 +1355,7 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
     }
     notify({
       title: `Kuota penuh (${qCheck.window}: ${qCheck.pct}%)`,
-      body: `${Math.min(pending.length, 4)} task masuk Retry Queue${qCheck.countdown ? ` · reset ${qCheck.countdown}` : ""}.`,
+      body: `${Math.min(queue.length, 4)} task masuk Retry Queue${qCheck.countdown ? ` · reset ${qCheck.countdown}` : ""}.`,
       level: "warning",
       timeout: 6000,
     });
@@ -1333,18 +1363,62 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
   }
 
   let dispatched = 0;
+  let resumedCount = 0;
   const used = new Set();
-  for (const task of pending) {
-    const candidate = mergedWorkers.find(
-      (w) => !w.unmanaged && !used.has(w.id) && w.status !== "working" && w.status !== "blocked" && (w.track === task.track || (task.track === "C" && w.role === "verifier"))
-    );
+  for (const task of queue) {
+    const isBlockedResume = isResumableBlocked(task);
+    const ownerName = task.claimWorker || task.staleWorker || null;
+    // For blocked/interrupted tasks, ALWAYS route back to the existing owner first (even if worker status is "blocked", as long as not live working!).
+    let candidate = null;
+    if (isBlockedResume && ownerName) {
+      candidate = mergedWorkers.find(
+        (w) =>
+          !w.unmanaged &&
+          !used.has(w.id) &&
+          w.status !== "working" &&
+          w.status !== "in_progress" &&
+          w.name.toLowerCase() === String(ownerName).toLowerCase()
+      ) ?? null;
+    }
+    if (!candidate && isBlockedResume) {
+      candidate = mergedWorkers.find(
+        (w) =>
+          !w.unmanaged &&
+          !used.has(w.id) &&
+          w.status !== "working" &&
+          w.status !== "in_progress" &&
+          w.current_task === task.id
+      ) ?? null;
+    }
+    if (!candidate && (!isBlockedResume || !ownerName)) {
+      candidate = mergedWorkers.find(
+        (w) =>
+          !w.unmanaged &&
+          !used.has(w.id) &&
+          w.status !== "working" &&
+          w.status !== "in_progress" &&
+          w.status !== "blocked" &&
+          (w.track === task.track || (task.track === "C" && w.role === "verifier"))
+      ) ?? null;
+    }
     if (!candidate) continue;
     used.add(candidate.id);
-    const ok = await sendTaskToWorker(candidate, task, snapshot);
-    if (ok) dispatched += 1;
+    const ok = await sendTaskToWorker(candidate, task, snapshot, { unlockIfBlocked: isBlockedResume });
+    if (ok) {
+      dispatched += 1;
+      if (isBlockedResume) resumedCount += 1;
+    }
   }
   if (dispatched === 0) {
-    notify({ title: "No idle matching worker", body: "Tambah worker baru atau tunggu worker aktif selesai.", level: "warning", timeout: 3200 });
+    notify({ title: "No available worker to dispatch/resume", body: "Tunggu worker aktif selesai atau lepas claim yang macet.", level: "warning", timeout: 3600 });
+  } else if (resumedCount > 0) {
+    const newCount = dispatched - resumedCount;
+    notify({
+      title: `${dispatched} task jalan (${resumedCount} di-resume)`,
+      body: newCount > 0 ? `${resumedCount} task blocked/stale dilanjutkan + ${newCount} task pending baru.` : `${resumedCount} task blocked/stale otomatis dilanjutkan ke pemiliknya.`,
+      level: "success",
+      timeout: 3800,
+    });
   } else if (awaitingUser.length > 0) {
     notify({
       title: `${dispatched} task jalan (diskusi dilewati)`,
@@ -1465,12 +1539,61 @@ export async function deleteNote(noteId, snapshot) {
   }
 }
 
-export async function resetNoteToRaw(noteId, snapshot) {
+export async function resetNoteToRaw(noteId, snapshot, { removeDiscussion = true } = {}) {
+  const now = new Date().toISOString();
+  const targetNote = (snapshot.notes ?? []).find((n) => n.id === noteId) ?? null;
+  const linkedDiscId = targetNote?.discussion_id ?? null;
+
   const notes = (snapshot.notes ?? []).map((n) =>
-    n.id === noteId ? { ...n, status: "raw", discussion_id: null, updated_at: new Date().toISOString() } : n
+    n.id === noteId
+      ? { ...n, status: "raw", discussion_id: null, topic_slug: null, updated_at: now }
+      : n
   );
-  await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
-  notify({ title: `${noteId} reset to RAW`, body: "Siap dikirim ulang ke /discuss.", level: "info", timeout: 2200 });
+  snapshot.notes = notes;
+  const writes = [writeImdoJson("notes.json", { version: 1, notes }, snapshot.info)];
+
+  let removedCount = 0;
+  if (removeDiscussion) {
+    const curDiscs = Array.isArray(snapshot.discussions) ? snapshot.discussions : [];
+    const removedIds = [];
+    const nextDiscs = curDiscs.filter((d) => {
+      const hit = d && (d.id === linkedDiscId || d.note_id === noteId || d.id === noteId);
+      if (hit) {
+        removedIds.push(d.id);
+        return false;
+      }
+      return true;
+    });
+    removedCount = removedIds.length;
+    if (removedCount > 0) {
+      for (const rid of removedIds) {
+        clearPendingOptionsFor(snapshot?.info?.machine ?? null, rid);
+      }
+      snapshot.discussions = nextDiscs;
+      writes.push(writeImdoJson("discussions.json", { version: 1, discussions: nextDiscs }, snapshot.info));
+    }
+  }
+
+  await Promise.all(writes);
+  setShared(SELECTED_DISC_KEY, noteId);
+  await appendEvent(
+    {
+      kind: "note",
+      worker: "User",
+      task: noteId,
+      status: "raw",
+      message: `Rolled back ${noteId} to RAW${removedCount > 0 ? ` (cleared ${removedCount} discussion)` : ""}`,
+    },
+    snapshot
+  );
+  notify({
+    title: `${noteId} di-rollback ke RAW`,
+    body: removedCount > 0
+      ? "Diskusi lama dihapus, teks & gambar tetap aman — siap diedit & /discuss ulang."
+      : "Siap diedit & dikirim ulang ke /discuss.",
+    level: "success",
+    timeout: 3200,
+  });
 }
 
 export async function selectDiscussionOption(discId, questionId, optionKey, snapshot) {

@@ -1,7 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, setShared, window, checking, notify, closeOverlay } from "herdr";
-import { getRetryQueue, getNoteDraft, saveNoteDraft, pasteImageFromClipboard, clearAllWorkers, clearReleasedNotes, sendTaskToWorker, checkQuotaReady, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, getEditNoteDraft, saveEditNoteDraft, pasteImageFromClipboard, clearAllWorkers, clearReleasedNotes, sendTaskToWorker, checkQuotaReady, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
 import { loadSnapshot, loadSshAliases, getSharedSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY, SNAP_SEQ_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -56,23 +56,28 @@ export default class ImdoHarness extends View {
 
     if (this.role === "dialog") {
       const kind = props()?.kind ?? "add_note";
+      this.dialogKind = kind;
       const isEditNote = kind === "edit_note";
       const editNoteObj = isEditNote ? (props()?.note ?? null) : null;
+      const editDraft = isEditNote ? getEditNoteDraft(editNoteObj?.id) : null;
       const draft = getNoteDraft();
       const targetW = props()?.worker ?? null;
-      this.notePriority = isEditNote ? (editNoteObj?.priority || "med") : (draft.priority || "med");
+      this.notePriority = isEditNote ? (editDraft?.priority || editNoteObj?.priority || "med") : (draft.priority || "med");
       this.noteAttachments = isEditNote
-        ? (Array.isArray(editNoteObj?.attachments) ? [...editNoteObj.attachments] : [])
+        ? (Array.isArray(editDraft?.attachments) ? [...editDraft.attachments] : (Array.isArray(editNoteObj?.attachments) ? [...editNoteObj.attachments] : []))
         : (Array.isArray(draft.attachments) ? [...draft.attachments] : []);
       this.noteTitleInput = InputState.new({
         placeholder: "Contoh: Animasi shuffle kartu lebih halus...",
-        value: isEditNote ? (editNoteObj?.title ?? "") : (draft.title || ""),
+        value: isEditNote ? (editDraft?.title ?? editNoteObj?.title ?? "") : (draft.title || ""),
       });
       this.noteBodyInput = TextareaState.new({
         placeholder: "Tulis catatan mentah atau ide perbaikan selengkapnya...\n(Shift+Enter untuk baris baru, Ctrl+Enter untuk simpan)",
-        value: isEditNote ? (editNoteObj?.body ?? "") : (draft.body || ""),
+        value: isEditNote ? (editDraft?.body ?? editNoteObj?.body ?? "") : (draft.body || ""),
         rows: 12,
       });
+      this.noteDraftDirty = false;
+      this.lastSavedDraftTitle = this.noteTitleInput.value();
+      this.lastSavedDraftBody = this.noteBodyInput.value();
       this.dlgName = InputState.new({
         placeholder: "e.g. Kira",
         value: kind === "edit_worker" ? (targetW?.name ?? "") : "",
@@ -103,15 +108,28 @@ export default class ImdoHarness extends View {
       });
 
       if (kind === "add_note" || isEditNote) {
-        if (!isEditNote) {
-          // Persist draft automatically on every keystroke so closing the modal NEVER loses your work!
-          this.noteTitleInput.on("change", () => {
-            saveNoteDraft({ title: this.noteTitleInput.value() });
-          });
-          this.noteBodyInput.on("change", () => {
-            saveNoteDraft({ body: this.noteBodyInput.value() });
-          });
-        }
+        // NEVER call setShared() on every single keystroke — it triggers a full cross-view re-render mid-edit!
+        // Instead, mark dirty locally and flush quietly on a 1.5s interval, blur, and close.
+        this.flushNoteDraft = () => {
+          const title = this.noteTitleInput.value();
+          const body = this.noteBodyInput.value();
+          if (title === this.lastSavedDraftTitle && body === this.lastSavedDraftBody) return;
+          this.lastSavedDraftTitle = title;
+          this.lastSavedDraftBody = body;
+          this.noteDraftDirty = false;
+          if (isEditNote && editNoteObj?.id) {
+            saveEditNoteDraft(editNoteObj.id, { title, body, priority: this.notePriority, attachments: this.noteAttachments });
+          } else {
+            saveNoteDraft({ title, body, priority: this.notePriority, attachments: this.noteAttachments });
+          }
+        };
+        const markDirty = () => {
+          this.noteDraftDirty = true;
+        };
+        this.noteTitleInput.on("change", markDirty);
+        this.noteBodyInput.on("change", markDirty);
+        this.noteTitleInput.on("blur", () => this.flushNoteDraft?.());
+        this.noteBodyInput.on("blur", () => this.flushNoteDraft?.());
         this.noteTitleInput.on("submit", (_e, cx) => {
           this.noteBodyInput.focus();
           cx.notify();
@@ -128,7 +146,8 @@ export default class ImdoHarness extends View {
               const res = await pasteImageFromClipboard(this.snapshot, { silentIfNoImage: true });
               if (res?.ok && res.attachment) {
                 this.noteAttachments = [...(this.noteAttachments ?? []), res.attachment];
-                if (!isEditNote) saveNoteDraft({ attachments: this.noteAttachments });
+                if (isEditNote && editNoteObj?.id) saveEditNoteDraft(editNoteObj.id, { attachments: this.noteAttachments });
+                else saveNoteDraft({ attachments: this.noteAttachments });
               }
             } finally {
               this.noteUploading = false;
@@ -139,6 +158,11 @@ export default class ImdoHarness extends View {
         this.noteTitleInput.on("paste_other", onPasteImage);
         this.noteBodyInput.on("paste_other", onPasteImage);
         // IMPORTANT: Do NOT bind noteBodyInput.on("submit") — GPUI Textarea fires it on Shift+Enter and closed the modal!
+        if (!checking()) {
+          cx.timer.every(1500, () => {
+            if (this.noteDraftDirty) this.flushNoteDraft?.();
+          });
+        }
         if (isEditNote || (draft.title && !draft.body)) this.noteBodyInput.focus();
         else this.noteTitleInput.focus();
       }
@@ -374,13 +398,19 @@ export default class ImdoHarness extends View {
     const curMachineKey = activeMachineKey(curMachine);
 
     // Non-leader views adopt the leader's published snapshot instantly with ZERO extra exec calls!
+    const isNoteDialog = this.role === "dialog" && (this.dialogKind === "add_note" || this.dialogKind === "edit_note");
     if (!checking() && snapSeq !== this.lastSnapSeq) {
       this.lastSnapSeq = snapSeq;
       const sharedSnap = getSharedSnapshot();
       if (sharedSnap) {
-        this.applySnapshot(sharedSnap);
-        if (this.role === "dashboard") {
-          this.processDashboardSnapshotEffects(cx);
+        if (isNoteDialog) {
+          // Keep snapshot data fresh quietly without rebuilding mergedWorkers/UI while user is typing a note!
+          this.snapshot = sharedSnap;
+        } else {
+          this.applySnapshot(sharedSnap);
+          if (this.role === "dashboard") {
+            this.processDashboardSnapshotEffects(cx);
+          }
         }
       }
     }

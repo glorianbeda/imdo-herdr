@@ -261,14 +261,14 @@ export function renderKanbanView(view, t) {
   ];
   const todoTasks = tasks.filter((tk) => tk.track !== "C" && tk.status === "pending");
   const decidedDiscs = discs.filter((d) => d.status === "decided");
-  // Ensure blocked, interrupted, stale, and unknown-track tasks NEVER fall between columns!
-  const inProgressTasks = tasks.filter(
-    (tk) => tk.track !== "C" && (tk.status === "in_progress" || tk.status === "blocked" || tk.status === "interrupted")
-  );
-  const verifyTasks = tasks.filter((tk) => tk.track === "C" && tk.status !== "completed" && tk.status !== "removed");
+  // Separate active IN PROGRESS vs BLOCKED / RETRY (across ALL tracks A/B/C!) so cards never pile up or duplicate!
+  const isBlockedOrStale = (tk) => tk.status === "blocked" || tk.status === "interrupted" || Boolean(tk.staleLock);
+  const blockedTasks = tasks.filter((tk) => tk.status !== "completed" && tk.status !== "removed" && isBlockedOrStale(tk));
+  const inProgressTasks = tasks.filter((tk) => tk.track !== "C" && tk.status === "in_progress" && !isBlockedOrStale(tk));
+  const verifyTasks = tasks.filter((tk) => tk.track === "C" && tk.status !== "completed" && tk.status !== "removed" && !isBlockedOrStale(tk));
   const doneTasks = tasks.filter((tk) => tk.status === "completed");
   const undoneAll = tasks.filter((tk) => tk.status !== "completed" && tk.status !== "removed");
-  const blockedOrStaleCount = tasks.filter((tk) => tk.status === "blocked" || tk.status === "interrupted" || tk.staleLock).length;
+  const blockedOrStaleCount = blockedTasks.length;
   const canPublish = doneTasks.length > 0 && undoneAll.length === 0 && !scanOffline && unreleasedClaims.length === 0;
 
   return v_flex()
@@ -467,16 +467,27 @@ export function renderKanbanView(view, t) {
         )
         .child(
           columnShell(
-            "IN PROGRESS / BLOCKED",
+            "IN PROGRESS",
             inProgressTasks.length + untrackedWorkers.length,
             "#22d3ee",
             t,
             inProgressTasks.length + untrackedWorkers.length === 0
-              ? [div().text_size(10.5).text_color(t.dim).p(4).child("No running/blocked Track A/B tasks.")]
+              ? [div().text_size(10.5).text_color(t.dim).p(4).child("No running Track A/B tasks.")]
               : [
                   ...inProgressTasks.map((tk) => taskCard(tk, t, snapshot, merged)),
                   ...untrackedWorkers.map((w) => untrackedSessionCard(w, t)),
                 ]
+          )
+        )
+        .child(
+          columnShell(
+            "BLOCKED / RETRY",
+            blockedTasks.length,
+            "#facc15",
+            t,
+            blockedTasks.length === 0
+              ? [div().text_size(10.5).text_color(t.dim).p(4).child("No blocked or stale tasks.")]
+              : blockedTasks.map((tk) => taskCard(tk, t, snapshot, merged))
           )
         )
         .child(
