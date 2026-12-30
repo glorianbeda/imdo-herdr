@@ -1,8 +1,8 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
-import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers, clearReleasedNotes, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
+import { loadSnapshot, getSharedSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY, SNAP_SEQ_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
 import { renderTabsBar } from "./view_tabs.js";
@@ -17,18 +17,25 @@ import { renderDialog } from "./view_dialogs.js";
 export default class ImdoHarness extends View {
   init(_props, cx) {
     this.role = props()?.role ?? "dialog";
+    this.isLeader = this.role === "tabs"; // Single polling leader (top bar is always visible) — avoids 7x exec storms!
+    this.reloading = false;
+    this.reloadQueued = false;
     this.lastRev = -1;
+    this.lastSnapSeq = -1;
     this.lastDir = "";
     this.lastMachine = "";
     this.lastAccountCmdId = String(shared(ACCOUNT_CMD_KEY)?.id ?? "");
     this.lastDeployCmdId = String(shared(DEPLOY_CMD_KEY)?.id ?? "");
     this.dlgDeployConfirmStep = 1;
+    this.dlgDeployClearNotes = true;
+    this.noteAttachments = [];
     this.notePriority = "med";
     this.dlgTrack = "A";
     this.logKindFilter = "all";
     this.logWorkerFilter = "all";
     this.seenConflicts = new Set();
-    this.snapshot = {
+    const sharedSnap = getSharedSnapshot();
+    this.snapshot = sharedSnap ?? {
       info: resolveProjectDir(),
       notes: [],
       discussions: [],
@@ -45,7 +52,7 @@ export default class ImdoHarness extends View {
       scanError: null,
       lastScanAt: null,
     };
-    this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, []);
+    this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, this.snapshot.tasks ?? []);
 
     if (this.role === "dialog") {
       const kind = props()?.kind ?? "add_note";
@@ -54,6 +61,9 @@ export default class ImdoHarness extends View {
       const draft = getNoteDraft();
       const targetW = props()?.worker ?? null;
       this.notePriority = isEditNote ? (editNoteObj?.priority || "med") : (draft.priority || "med");
+      this.noteAttachments = isEditNote
+        ? (Array.isArray(editNoteObj?.attachments) ? [...editNoteObj.attachments] : [])
+        : (Array.isArray(draft.attachments) ? [...draft.attachments] : []);
       this.noteTitleInput = InputState.new({
         placeholder: "Contoh: Animasi shuffle kartu lebih halus...",
         value: isEditNote ? (editNoteObj?.title ?? "") : (draft.title || ""),
@@ -107,7 +117,10 @@ export default class ImdoHarness extends View {
 
     if (checking()) return;
 
-    this.reload(cx);
+    // ONLY the single leader view polls remote/disk on init & timer — all sibling views consume shared snapshot!
+    if (this.isLeader || !sharedSnap) {
+      this.reload(cx, { force: this.isLeader });
+    }
 
     // Only the dashboard polls live Antigravity quota & models (shared with all views).
     if (this.role === "dashboard") {
@@ -135,57 +148,83 @@ export default class ImdoHarness extends View {
       });
     }
 
-    // Gentle disk state sync for active views.
-    if (this.role !== "pane") {
-      cx.timer.every(8000, (cx) => {
+    // Gentle single-leader sync every 10s (prevents 7-view herdr.exec storms!).
+    if (this.isLeader) {
+      cx.timer.every(10000, (cx) => {
         if (window()?.visible === false) return;
         this.reload(cx);
       });
     }
   }
 
-  async reloadAsync() {
-    try {
-      const snap = await loadSnapshot();
-      const prevRelKey = this.lastReleaseKey;
-      const curRelCount = Array.isArray(snap.state?.releases) ? snap.state.releases.length : 0;
-      const curVer = String(snap.state?.current_version ?? "");
-      const curRelKey = `${snap.info?.machine ?? "local"}|${curVer}|${curRelCount}`;
-      this.snapshot = snap;
-      this.lastDir = snap.info?.dir ?? "";
-      this.mergedWorkers = mergeLiveWorkers(snap.workers, snap.tasks);
+  applySnapshot(snap) {
+    if (!snap) return;
+    this.snapshot = snap;
+    this.lastDir = snap.info?.dir ?? "";
+    this.mergedWorkers = mergeLiveWorkers(snap.workers ?? defaultWorkers(), snap.tasks ?? []);
+  }
 
-      // Auto-clear ALL idle/done workers whenever a NEW release version is published!
-      if (this.role === "dashboard" && !checking()) {
-        if (prevRelKey && prevRelKey.startsWith(`${snap.info?.machine ?? "local"}|`) && prevRelKey !== curRelKey) {
-          this.lastReleaseKey = curRelKey;
-          await clearAllWorkers(snap.info?.machine ?? null, `Release ${curVer || "baru"} selesai`);
-        } else {
-          this.lastReleaseKey = curRelKey;
-        }
-        for (const cf of snap.conflicts ?? []) {
-          if (cf.status === "open" && !this.seenConflicts.has(cf.id)) {
-            this.seenConflicts.add(cf.id);
-            notify({
-              title: `Worker Conflict: ${cf.target}`,
-              body: cf.summary || "Klik DISCUSS FIX di Dashboard untuk bahas penyelesaiannya.",
-              level: "warning",
-              timeout: 6000,
-            });
-          }
-        }
-      }
+  async reloadAsync(opts = {}) {
+    try {
+      const snap = await loadSnapshot({ force: Boolean(opts.force), owner: this.role });
+      if (snap) this.applySnapshot(snap);
     } catch {
       // keep previous snapshot
     }
   }
 
-  reload(cx) {
+  reload(cx, opts = {}) {
     if (!cx || checking()) return;
+    if (this.reloading) {
+      if (opts.force) this.reloadQueued = true;
+      return;
+    }
+    this.reloading = true;
     cx.spawn(async (cx) => {
-      await this.reloadAsync();
-      cx.notify();
+      try {
+        await this.reloadAsync(opts);
+        cx.notify();
+      } finally {
+        this.reloading = false;
+        if (this.reloadQueued) {
+          this.reloadQueued = false;
+          this.reload(cx, { force: true });
+        }
+      }
     });
+  }
+
+  processDashboardSnapshotEffects(cx) {
+    const snap = this.snapshot;
+    if (!snap || checking()) return;
+    const prevRelKey = this.lastReleaseKey;
+    const curRelCount = Array.isArray(snap.state?.releases) ? snap.state.releases.length : 0;
+    const curVer = String(snap.state?.current_version ?? "");
+    const curRelKey = `${snap.info?.machine ?? "local"}|${curVer}|${curRelCount}`;
+
+    if (prevRelKey && prevRelKey.startsWith(`${snap.info?.machine ?? "local"}|`) && prevRelKey !== curRelKey) {
+      this.lastReleaseKey = curRelKey;
+      cx.spawn(async () => {
+        await Promise.all([
+          clearAllWorkers(snap.info?.machine ?? null, `Release ${curVer || "baru"} selesai`),
+          clearReleasedNotes(snap, { reason: `Release ${curVer || "baru"}` }),
+        ]);
+      });
+    } else {
+      this.lastReleaseKey = curRelKey;
+    }
+
+    for (const cf of snap.conflicts ?? []) {
+      if (cf.status === "open" && !this.seenConflicts.has(cf.id)) {
+        this.seenConflicts.add(cf.id);
+        notify({
+          title: `Worker Conflict: ${cf.target}`,
+          body: cf.summary || "Klik DISCUSS FIX di Dashboard untuk bahas penyelesaiannya.",
+          level: "warning",
+          timeout: 6000,
+        });
+      }
+    }
   }
 
   render(cx) {
@@ -216,21 +255,37 @@ export default class ImdoHarness extends View {
       if (dCmd && typeof dCmd === "object" && dCmd.id && dCmd.id !== this.lastDeployCmdId) {
         this.lastDeployCmdId = dCmd.id;
         cx.spawn(async () => {
-          await triggerDeploy(dCmd.mode || "prepare", this.snapshot, this.mergedWorkers, dCmd.env ?? null);
+          await triggerDeploy(dCmd.mode || "prepare", this.snapshot, this.mergedWorkers, dCmd.env ?? null, { clearNotes: dCmd.clearNotes !== false });
         });
       }
     }
 
     const rev = Number(shared(REV_KEY) ?? 0);
+    const snapSeq = Number(shared(SNAP_SEQ_KEY) ?? 0);
     const curDir = resolveProjectDir().dir;
     const curMachine = getActiveMachine();
     const curMachineKey = activeMachineKey(curMachine);
+
+    // Non-leader views adopt the leader's published snapshot instantly with ZERO extra exec calls!
+    if (!checking() && snapSeq !== this.lastSnapSeq) {
+      this.lastSnapSeq = snapSeq;
+      const sharedSnap = getSharedSnapshot();
+      if (sharedSnap) {
+        this.applySnapshot(sharedSnap);
+        if (this.role === "dashboard") {
+          this.processDashboardSnapshotEffects(cx);
+        }
+      }
+    }
+
     if (!checking() && (rev !== this.lastRev || curDir !== this.lastDir || curMachineKey !== this.lastMachine)) {
       const machineChanged = curMachineKey !== this.lastMachine;
       this.lastRev = rev;
       this.lastDir = curDir;
       this.lastMachine = curMachineKey;
-      this.reload(cx);
+      if (this.isLeader) {
+        this.reload(cx, { force: true });
+      }
       if (this.role === "dashboard" && machineChanged) {
         cx.spawn(async () => {
           await Promise.all([

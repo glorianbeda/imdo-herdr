@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
-import { sendTaskToWorker, autoDispatchTasks, switchCenterView, triggerDiscussForNote, triggerImprovementsForDiscussion, requestDeployConfirm, focusWorkerTerminal } from "./actions.js";
+import { sendTaskToWorker, dismissTrackerTask, releaseWorkerTask, autoDispatchTasks, switchCenterView, triggerDiscussForNote, triggerImprovementsForDiscussion, requestDeployConfirm, focusWorkerTerminal } from "./actions.js";
 
 function columnShell(title, count, color, t, children) {
   return v_flex()
@@ -113,7 +113,52 @@ function taskCard(tk, t, snapshot, merged) {
         .when(isFreshLock, (el) =>
           el.child(neoBadge("LOCKED", t.working, "#0b0c12", { h: 17, px: 6, size: 8 }))
         )
-        .when(!isFreshLock && tk.unreleasedClaim && tk.status === "in_progress", (el) =>
+        .when(!isFreshLock && tk.synthetic && tk.source === "worker", (el) =>
+          el.child(
+            neoButton(`kb-release-${uid}`, "LEPAS", t, {
+              solid: true,
+              bg: t.blocked,
+              fg: "#0b0c12",
+              h: 20,
+              px: 8,
+              size: 8.5,
+              tooltip: `Lepas status stuck ${tk.staleWorker || tk.assignee} dari ${tk.id} di workers.json`,
+              onClick: () => releaseWorkerTask(tk.workerId || tk.staleWorker || tk.assignee, snapshot),
+            })
+          )
+        )
+        .when(!isFreshLock && tk.synthetic && tk.source === "tracker", (el) =>
+          el.child(
+            h_flex()
+              .gap(4)
+              .child(
+                neoButton(`kb-dismiss-${uid}`, "TUTUP", t, {
+                  h: 20,
+                  px: 6,
+                  size: 8.5,
+                  tooltip: `Tandai baris ${tk.id} di Master Tracker sebagai ⚪ REMOVED (hapus dari daftar tugas hantu)`,
+                  onClick: () => dismissTrackerTask(tk, snapshot),
+                })
+              )
+              .when(Boolean(matchWorker), (r) =>
+                r.child(
+                  neoButton(`kb-sync-${uid}`, "SYNC", t, {
+                    solid: true,
+                    bg: t.blocked,
+                    fg: "#0b0c12",
+                    icon: "refresh",
+                    iconSize: 9,
+                    h: 20,
+                    px: 6,
+                    size: 8.5,
+                    tooltip: `Minta worker cek apakah ${tk.id} sudah digantikan task lain & sinkronkan Master Tracker`,
+                    onClick: () => sendTaskToWorker(matchWorker, tk, snapshot),
+                  })
+                )
+              )
+          )
+        )
+        .when(!isFreshLock && !(tk.synthetic && (tk.source === "tracker" || tk.source === "worker")) && tk.unreleasedClaim && tk.status === "in_progress", (el) =>
           el.child(
             neoButton(`kb-resume-${uid}`, "RESUME", t, {
               icon: "play",
@@ -125,7 +170,7 @@ function taskCard(tk, t, snapshot, merged) {
             })
           )
         )
-        .when(!isFreshLock && canResume && Boolean(matchWorker) && !(tk.unreleasedClaim && tk.status === "in_progress"), (el) =>
+        .when(!isFreshLock && !(tk.synthetic && (tk.source === "tracker" || tk.source === "worker")) && canResume && Boolean(matchWorker) && !(tk.unreleasedClaim && tk.status === "in_progress"), (el) =>
           el.child(
             neoButton(`kb-run-${uid}`, tk.status === "pending" ? "RUN" : "RESUME", t, {
               solid: tk.status === "interrupted" || Boolean(tk.staleLock),
@@ -191,9 +236,9 @@ export function renderKanbanView(view, t) {
   const inProgressTasks = tasks.filter(
     (tk) => tk.track !== "C" && (tk.status === "in_progress" || tk.status === "blocked" || tk.status === "interrupted")
   );
-  const verifyTasks = tasks.filter((tk) => tk.track === "C" && tk.status !== "completed");
+  const verifyTasks = tasks.filter((tk) => tk.track === "C" && tk.status !== "completed" && tk.status !== "removed");
   const doneTasks = tasks.filter((tk) => tk.status === "completed");
-  const undoneAll = tasks.filter((tk) => tk.status !== "completed");
+  const undoneAll = tasks.filter((tk) => tk.status !== "completed" && tk.status !== "removed");
   const blockedOrStaleCount = tasks.filter((tk) => tk.status === "blocked" || tk.status === "interrupted" || tk.staleLock).length;
   const canPublish = doneTasks.length > 0 && undoneAll.length === 0 && !scanOffline && unreleasedClaims.length === 0;
 
@@ -234,7 +279,7 @@ export function renderKanbanView(view, t) {
                 h: 28,
                 px: 8,
                 tooltip: "Scan ulang tasks, locks & claims",
-                onClick: (_e, cx) => view.reload(cx),
+                onClick: (_e, cx) => view.reload(cx, { force: true }),
               })
             )
             .child(
@@ -272,6 +317,8 @@ export function renderKanbanView(view, t) {
           .gap(8)
           .child(
             div()
+              .flex_1()
+              .min_w_0()
               .text_size(10.5)
               .text_color(t.unknown)
               .child(`Koneksi ke project terputus (${snapshot?.scanError || "offline"}) — menampilkan cache task terakhir agar status tidak hilang. Jangan release sebelum sinkron!`)
@@ -284,7 +331,7 @@ export function renderKanbanView(view, t) {
               h: 22,
               px: 8,
               size: 9,
-              onClick: (_e, cx) => view.reload(cx),
+              onClick: (_e, cx) => view.reload(cx, { force: true }),
             })
           )
       )

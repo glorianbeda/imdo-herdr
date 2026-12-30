@@ -58,7 +58,7 @@ export function renderTabsBar(view, t) {
   const pendingNotes = (view.snapshot?.notes ?? []).filter((n) => n.status === "raw").length;
   const awaitingDiscs = (view.snapshot?.discussions ?? []).filter((d) => d.status === "awaiting_user").length;
   const tasks = view.snapshot?.tasks ?? [];
-  const pendingTasks = tasks.filter((tk) => tk.status !== "completed").length;
+  const pendingTasks = tasks.filter((tk) => tk.status !== "completed" && tk.status !== "removed").length;
   const hasUntrackedActive = (view.mergedWorkers ?? []).some((w) => !w.unmanaged && w.liveWorkingUntracked);
   const scanOffline = Boolean(view.snapshot?.scanOffline);
   const kanbanBadge = scanOffline && pendingTasks === 0

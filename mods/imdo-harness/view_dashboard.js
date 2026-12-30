@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, requestDeployConfirm, resolveDeployEnvs, updateDeployCfg, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, releaseWorkerTask, switchCenterView, requestDeployConfirm, resolveDeployEnvs, updateDeployCfg, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -11,7 +11,7 @@ export function renderDashboard(view, t) {
   const activeMachine = snapshot?.info?.machine ?? null;
   const merged = view.mergedWorkers.filter((w) => (w.machine ?? null) === activeMachine);
   const tasks = snapshot?.tasks ?? [];
-  const pendingTasks = tasks.filter((tk) => tk.status !== "completed");
+  const pendingTasks = tasks.filter((tk) => tk.status !== "completed" && tk.status !== "removed");
   const completedTasks = tasks.filter((tk) => tk.status === "completed");
   const notes = snapshot?.notes ?? [];
   const activeNotes = notes.filter((n) => n.status === "raw" || n.status === "discussing");
@@ -51,8 +51,8 @@ export function renderDashboard(view, t) {
             h: 26,
             px: 7,
             tooltip: "Refresh quota & workspace state",
-            onClick: () => {
-              view.reload();
+            onClick: (_e, cx) => {
+              view.reload(cx, { force: true });
               refreshQuota({ force: true, machine: activeMachine });
             },
           })
@@ -353,6 +353,20 @@ export function renderDashboard(view, t) {
                       .gap(4)
                       .items_center()
                       .flex_none()
+                      .when(!w.unmanaged && Boolean(w.current_task), (el) =>
+                        el.child(
+                          neoButton(`dash-rel-${w.id}`, "LEPAS", t, {
+                            h: 18,
+                            px: 5,
+                            size: 7.5,
+                            tooltip: `Lepas assignment ${w.current_task} dari ${w.name}`,
+                            onClick: (_e, cx) => {
+                              cx.stop_propagation();
+                              releaseWorkerTask(w.id, snapshot);
+                            },
+                          })
+                        )
+                      )
                       .when(!w.unmanaged, (el) =>
                         el.child(
                           neoButton(`dash-edit-${w.id}`, "EDIT", t, {

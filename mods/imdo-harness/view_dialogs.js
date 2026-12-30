@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg, pickImagesForNote, pasteImageFromClipboard, openAttachmentLocal } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
@@ -863,22 +863,65 @@ function renderConfirmDeployDialog(view, t, close) {
           )
         )
     )
-    // Step 2 explicit double-confirm prompt
+    // Step 2 explicit double-confirm prompt + optional auto-clear notes toggle
     .child(
-      div()
+      v_flex()
         .flex_1()
-        .p(9)
-        .rounded(9)
-        .bg(step === 2 ? "#33141c" : t.raised)
-        .border_1()
-        .border_color(step === 2 ? t.unknown : t.border)
-        .text_size(10.5)
-        .font_semibold()
-        .text_color(step === 2 ? t.unknown : t.muted)
+        .gap(7)
         .child(
-          step === 2
-            ? `Konfirmasi ke-2 (FINAL): Yakin benar-benar mau menjalankan ${releaseCmd} ke ${envLabel} pada ${projectLabel}?`
-            : `Langkah 1 dari 2: Periksa target environment, mode rilis, dan status task di atas sebelum lanjut ke konfirmasi akhir.`
+          h_flex()
+            .id("dlg-dep-clear-notes")
+            .px(9)
+            .py(6)
+            .rounded(8)
+            .bg(view.dlgDeployClearNotes !== false ? "#1c2b0d" : t.canvas)
+            .border_1()
+            .border_color(view.dlgDeployClearNotes !== false ? t.done : t.border)
+            .items_center()
+            .gap(7)
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              view.dlgDeployClearNotes = view.dlgDeployClearNotes === false;
+              cx.notify();
+            })
+            .child(
+              h_flex()
+                .size(16)
+                .flex_none()
+                .rounded(4)
+                .bg(view.dlgDeployClearNotes !== false ? t.done : t.raised)
+                .border_1()
+                .border_color("#05060a")
+                .items_center()
+                .justify_center()
+                .text_size(10)
+                .font_bold()
+                .text_color("#0b0c12")
+                .child(view.dlgDeployClearNotes !== false ? "✓" : "")
+            )
+            .child(
+              div()
+                .text_size(9.5)
+                .font_semibold()
+                .text_color(t.foreground)
+                .child("Bersihkan notes & diskusi yang sudah dirilis (planned/done) setelah release")
+            )
+        )
+        .child(
+          div()
+            .p(9)
+            .rounded(9)
+            .bg(step === 2 ? "#33141c" : t.raised)
+            .border_1()
+            .border_color(step === 2 ? t.unknown : t.border)
+            .text_size(10.5)
+            .font_semibold()
+            .text_color(step === 2 ? t.unknown : t.muted)
+            .child(
+              step === 2
+                ? `Konfirmasi ke-2 (FINAL): Yakin benar-benar mau menjalankan ${releaseCmd} ke ${envLabel} pada ${projectLabel}?`
+                : `Langkah 1 dari 2: Periksa target environment, mode rilis, dan status task di atas sebelum lanjut ke konfirmasi akhir.`
+            )
         )
     )
     // Buttons
@@ -926,7 +969,7 @@ function renderConfirmDeployDialog(view, t, close) {
                 h: 32,
                 px: 14,
                 onClick: () => {
-                  queueDeployCmd({ mode, env: targetEnv, machine: p.machine ?? null });
+                  queueDeployCmd({ mode, env: targetEnv, machine: p.machine ?? null, clearNotes: view.dlgDeployClearNotes !== false });
                   close();
                 },
               })
@@ -1069,23 +1112,53 @@ export function renderDialog(view, t) {
   const isEditNote = kind === "edit_note";
   const targetNote = isEditNote ? (p?.note ?? null) : null;
   let saving = false;
+  const attachments = Array.isArray(view.noteAttachments) ? view.noteAttachments : [];
+  const isRemote = Boolean(view.snapshot?.info?.remote);
   const submitNote = (cx) => {
     if (saving) return;
     const title = view.noteTitleInput.value();
     const body = view.noteBodyInput.value().replace(/\n+$/, "");
-    if (!title.trim() && !body.trim()) return;
+    if (!title.trim() && !body.trim() && attachments.length === 0) return;
     saving = true;
     cx.spawn(async () => {
       if (isEditNote && targetNote) {
-        await updateNote(targetNote.id, { title, body, priority: view.notePriority }, view.snapshot);
+        await updateNote(targetNote.id, { title, body, priority: view.notePriority, attachments }, view.snapshot);
       } else {
-        await addRawNote({ title, body, priority: view.notePriority }, view.snapshot);
+        await addRawNote({ title, body, priority: view.notePriority, attachments }, view.snapshot);
         clearNoteDraft();
       }
       close();
     });
   };
   const draftExists = !isEditNote && hasNoteDraft();
+  const handlePickImages = (cx) => {
+    if (view.noteUploading) return;
+    view.noteUploading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const added = await pickImagesForNote(view.snapshot);
+        if (added.length > 0) {
+          view.noteAttachments = [...(view.noteAttachments ?? []), ...added];
+          if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+        }
+      } finally {
+        view.noteUploading = false;
+        cx.notify();
+      }
+    });
+  };
+  const handlePasteClipboard = (cx, { silentIfNoImage = false } = {}) => {
+    if (view.noteUploading) return;
+    cx.spawn(async (cx) => {
+      const res = await pasteImageFromClipboard(view.snapshot, { silentIfNoImage });
+      if (res?.ok && res.attachment) {
+        view.noteAttachments = [...(view.noteAttachments ?? []), res.attachment];
+        if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+        cx.notify();
+      }
+    });
+  };
 
   return v_flex()
     .id("dlg-note-root")
@@ -1093,7 +1166,7 @@ export function renderDialog(view, t) {
     .min_h(0)
     .bg(t.surface)
     .p(20)
-    .gap(14)
+    .gap(12)
     .on_key_down((e, cx) => {
       const k = String(e.key ?? "").toLowerCase();
       // Shift+Enter ALWAYS keeps the modal open & adds a newline inside Textarea!
@@ -1102,6 +1175,11 @@ export function renderDialog(view, t) {
       if (k === "enter" && (e.modifiers?.control || e.modifiers?.platform)) {
         cx.stop_propagation();
         submitNote(cx);
+        return;
+      }
+      // Ctrl+V / Cmd+V checks clipboard for an image silently (never blocks normal text paste!).
+      if (k === "v" && (e.modifiers?.control || e.modifiers?.platform)) {
+        handlePasteClipboard(cx, { silentIfNoImage: true });
       }
     })
     .child(
@@ -1136,6 +1214,7 @@ export function renderDialog(view, t) {
                     view.noteTitleInput.set_value("");
                     view.noteBodyInput.set_value("");
                     view.notePriority = "med";
+                    view.noteAttachments = [];
                     cx.notify();
                   },
                 })
@@ -1197,11 +1276,100 @@ export function renderDialog(view, t) {
         )
     )
     .child(
+      v_flex()
+        .flex_none()
+        .gap(6)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(
+              h_flex()
+                .items_center()
+                .gap(6)
+                .child(div().text_size(10.5).font_bold().text_color(t.muted).child(`LAMPIRAN GAMBAR (${attachments.length})`))
+                .when(isRemote, (el) => el.child(neoBadge("AUTO UPLOAD VPS", t.working, "#0b0c12", { h: 16, px: 5, size: 7.5 })))
+                .when(Boolean(view.noteUploading), (el) => el.child(neoBadge("UPLOADING...", t.blocked, "#0b0c12", { h: 16, px: 5, size: 7.5 })))
+            )
+            .child(
+              h_flex()
+                .gap(6)
+                .child(
+                  neoButton("dlg-paste-img", "CTRL+V IMG", t, {
+                    h: 24,
+                    px: 9,
+                    size: 9,
+                    tooltip: "Ambil screenshot/gambar dari clipboard lokal (otomatis upload ke VPS jika remote)",
+                    onClick: (_e, cx) => handlePasteClipboard(cx, { silentIfNoImage: false }),
+                  })
+                )
+                .child(
+                  neoButton("dlg-pick-img", "+ PILIH GAMBAR", t, {
+                    solid: true,
+                    bg: t.accent,
+                    fg: "#0b0c12",
+                    h: 24,
+                    px: 10,
+                    size: 9,
+                    tooltip: "Buka file browser lokal untuk memilih gambar (otomatis upload ke VPS jika remote)",
+                    onClick: (_e, cx) => handlePickImages(cx),
+                  })
+                )
+            )
+        )
+        .when(attachments.length > 0, (el) =>
+          el.child(
+            h_flex()
+              .gap(6)
+              .flex_wrap()
+              .children(
+                attachments.map((att, idx) =>
+                  h_flex()
+                    .px(8)
+                    .h(26)
+                    .gap(6)
+                    .items_center()
+                    .rounded(7)
+                    .bg(t.canvas)
+                    .border_1()
+                    .border_color(att.remote ? t.done : t.border)
+                    .child(neoBadge(att.remote ? "VPS" : "LOCAL", att.remote ? t.done : t.raised, att.remote ? "#0b0c12" : t.muted, { h: 15, px: 4, size: 7.5 }))
+                    .child(
+                      div()
+                        .id(`dlg-att-open-${idx}`)
+                        .text_size(9.5)
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .max_w(180)
+                        .truncate()
+                        .cursor_pointer()
+                        .on_click(() => openAttachmentLocal(att))
+                        .child(`${att.name || "image"}${att.size ? ` (${Math.max(1, Math.round(att.size / 1024))}KB)` : ""}`)
+                    )
+                    .child(
+                      div()
+                        .id(`dlg-att-rm-${idx}`)
+                        .cursor_pointer()
+                        .tooltip("Hapus lampiran")
+                        .on_click((_e, cx) => {
+                          view.noteAttachments = (view.noteAttachments ?? []).filter((_, j) => j !== idx);
+                          if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+                          cx.notify();
+                        })
+                        .child(icon("x", 10, t.dim))
+                    )
+                )
+              )
+          )
+        )
+    )
+    .child(
       h_flex()
         .flex_none()
         .justify_between()
         .items_center()
-        .pt(4)
+        .pt(2)
         .child(
           h_flex()
             .gap(6)

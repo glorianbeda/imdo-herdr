@@ -4,7 +4,7 @@ import { shared, setShared, openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { SELECTED_DISC_KEY } from "./state.js";
 import { getModelConfig, shortModelLabel } from "./quota.js";
-import { deleteNote, resetNoteToRaw, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion, switchCenterView } from "./actions.js";
+import { deleteNote, resetNoteToRaw, clearReleasedNotes, openAttachmentLocal, selectDiscussionOption, pickAllRecommended, triggerDiscussForNote, triggerImprovementsForDiscussion, switchCenterView } from "./actions.js";
 
 export function renderDiscussView(view, t) {
   const snapshot = view.snapshot;
@@ -88,25 +88,39 @@ export function renderDiscussView(view, t) {
               )
             )
         )
-        // Full-height button to open spacious Add Note modal (almost full screen)
         .child(
-          neoButton("notes-open-composer", "TAMBAH NOTE BARU", t, {
-            solid: true,
-            bg: t.solid,
-            fg: t.solid_foreground,
-            icon: "plus",
-            h: 34,
-            size: 11,
-            onClick: () =>
-              openOverlay({
-                mod: "imdo-harness",
-                kind: "dialog",
-                modal: true,
-                width: 0.84,
-                height: 0.78,
-                props: { role: "dialog", kind: "add_note" },
-              }),
-          }).w_full()
+          h_flex()
+            .gap(5)
+            .child(
+              neoButton("notes-open-composer", "TAMBAH NOTE BARU", t, {
+                solid: true,
+                bg: t.solid,
+                fg: t.solid_foreground,
+                icon: "plus",
+                h: 34,
+                size: 11,
+                onClick: () =>
+                  openOverlay({
+                    mod: "imdo-harness",
+                    kind: "dialog",
+                    modal: true,
+                    width: 0.84,
+                    height: 0.78,
+                    props: { role: "dialog", kind: "add_note" },
+                  }),
+              }).flex_1()
+            )
+            .when(notes.some((n) => n.status === "done" || n.status === "planned"), (el) =>
+              el.child(
+                neoButton("notes-clear-done", "CLEAR", t, {
+                  h: 34,
+                  px: 9,
+                  size: 9.5,
+                  tooltip: "Bersihkan notes & diskusi yang sudah planned/done (note raw tetap aman)",
+                  onClick: () => clearReleasedNotes(snapshot, { reason: "Manual clear" }),
+                })
+              )
+            )
         )
         // Notes List
         .child(
@@ -196,6 +210,34 @@ export function renderDiscussView(view, t) {
                   )
                   .child(div().text_size(11.5).font_bold().text_color(t.foreground).child(n.title))
                   .child(div().text_size(10.5).text_color(t.muted).child(n.body))
+                  .when(Array.isArray(n.attachments) && n.attachments.length > 0, (el) =>
+                    el.child(
+                      h_flex()
+                        .gap(4)
+                        .flex_wrap()
+                        .children(
+                          n.attachments.map((att, ai) =>
+                            h_flex()
+                              .id(`natt-${n.id}-${ai}`)
+                              .px(6)
+                              .h(18)
+                              .gap(4)
+                              .items_center()
+                              .rounded(5)
+                              .bg(t.canvas)
+                              .border_1()
+                              .border_color(att.remote ? t.done : t.border)
+                              .cursor_pointer()
+                              .on_click((_e, cx) => {
+                                cx.stop_propagation();
+                                openAttachmentLocal(att);
+                              })
+                              .child(div().text_size(8).font_bold().text_color(att.remote ? t.done : t.accent).child(att.remote ? "VPS" : "IMG"))
+                              .child(div().text_size(8.5).text_color(t.muted).max_w(130).truncate().child(att.name || "image"))
+                          )
+                        )
+                    )
+                  )
                   .child(
                     h_flex()
                       .justify_end()

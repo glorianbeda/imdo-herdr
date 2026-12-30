@@ -1,15 +1,62 @@
 import { readTextFile, writeTextFile, exec, notify, spaces, focused, agents, panes, terminals, appHome, home, shared, setShared, checking } from "herdr";
 
 export const REV_KEY = "imdo.rev";
+export const SNAPSHOT_KEY = "imdo.snapshot";
+export const SNAP_SEQ_KEY = "imdo.snapSeq";
+export const POLL_LOCK_KEY = "imdo.pollLock";
 export const SELECTED_NODE_KEY = "imdo.selectedNode";
 export const SELECTED_DISC_KEY = "imdo.selectedDiscussion";
 export const ACTIVE_VIEW_KEY = "imdo.activeView";
 export const CUSTOM_DIR_KEY = "imdo.customDir";
 export const PENDING_OPTS_KEY = "imdo.pendingOptions";
 
-// Tracks recent local writes so a background 8s remote poll NEVER overwrites fresh user clicks with stale remote data!
+// Tracks recent local writes so a background remote poll NEVER overwrites fresh user clicks with stale remote data!
 const lastLocalWriteAt = new Map();
 const remoteWriteChain = new Map();
+const ensuredDirs = new Set();
+const lastTasksCacheDigest = new Map();
+let inflightSnapshot = null;
+let inflightSnapshotKey = "";
+let lastGoodSnapshot = null;
+let lastGoodSnapshotKey = "";
+let lastGoodSnapshotAt = 0;
+
+function snapshotTargetKey(info) {
+  return `${info?.machine ?? "local"}|${info?.dir ?? ""}|${info?.remoteFolder ?? ""}`;
+}
+
+export function publishSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  try {
+    setShared(SNAPSHOT_KEY, snap);
+    const seq = Number(shared(SNAP_SEQ_KEY) ?? 0);
+    setShared(SNAP_SEQ_KEY, seq + 1);
+  } catch {
+    // ignore shared serialization edge cases
+  }
+}
+
+export function getSharedSnapshot() {
+  const s = shared(SNAPSHOT_KEY);
+  return s && typeof s === "object" && Array.isArray(s.tasks) ? s : null;
+}
+
+function tryAcquirePollLock(ownerId) {
+  const cur = shared(POLL_LOCK_KEY);
+  const now = Date.now();
+  if (cur && typeof cur === "object" && cur.owner !== ownerId && now - Number(cur.at ?? 0) < 20000) {
+    return false;
+  }
+  setShared(POLL_LOCK_KEY, { owner: ownerId, at: now });
+  return true;
+}
+
+function releasePollLock(ownerId) {
+  const cur = shared(POLL_LOCK_KEY);
+  if (cur && typeof cur === "object" && cur.owner === ownerId) {
+    setShared(POLL_LOCK_KEY, null);
+  }
+}
 
 function pendingKey(machine, discId, qId) {
   return `${machine ?? "local"}|${discId}|${qId}`;
@@ -168,9 +215,10 @@ async function readJsonSafe(path, fallback) {
 }
 
 async function ensureDir(dir) {
-  if (checking()) return;
+  if (checking() || !dir || ensuredDirs.has(dir)) return;
   try {
     await exec("mkdir", ["-p", dir], { timeout: 5000 });
+    ensuredDirs.add(dir);
   } catch {
     // ignore mkdir errors during fallback
   }
@@ -347,6 +395,10 @@ const SEP = ";;IMDO;;";
 function parseTaskStatus(text) {
   const s = String(text ?? "").trim();
   if (!s) return null;
+  // Check explicitly removed / superseded / duplicate / archived items FIRST (terminal, non-blocking!)
+  if (/\b(REMOVED|DELETED|DIHAPUS|MERGED|SUPERSEDED|DUPLICATE|DUPLIKAT|SKIPPED|OBSOLETE|DEPRECATED|ARCHIVED|DROPPED)\b|⚪/iu.test(s)) {
+    return "removed";
+  }
   // Check negative / incomplete / blocked / interrupted signals FIRST so "belum selesai" or "not completed" never matches completed!
   if (/\b(BELUM\s+SELESAI|BELUM\s+DONE|NOT\s+COMPLETED|NOT\s+DONE|UNCOMPLETED|INCOMPLETE|BUKAN\s+SELESAI|PARTIAL|BLOCKED|TERTAHAN|FAILED|FAIL|ERROR|GAGAL)\b|(?:⛔|❌|🔴)/iu.test(s)) {
     return "blocked";
@@ -369,10 +421,11 @@ function parseTaskStatus(text) {
 function isPureStatusCell(cell) {
   const cleaned = String(cell ?? "")
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, "")
+    .replace(/\[[ xX]\]/g, "")
     .replace(/[*`~_\[\]()]/g, "")
     .trim();
   if (!cleaned) return false;
-  return /^(?:all\s+tasks?\s+)?(?:completed|selesai|done|verified|passed|pending|in[\s_-]*progress|running|working|blocked|tertahan|interrupted|disconnected|terputus|putus|failed|fail|error|gagal|incomplete|partial|belum\s+selesai|not\s+completed|waiting|todo|open|queued|cancelled|canceled|aborted|stale|timeout)(?:\s*[:\/-]\s*.{0,32})?$/i.test(cleaned);
+  return /^(?:all\s+tasks?\s+)?(?:completed|selesai|done|verified|passed|pending|in[\s_-]*progress|running|working|blocked|tertahan|interrupted|disconnected|terputus|putus|failed|fail|error|gagal|incomplete|partial|belum\s+selesai|not\s+completed|waiting|todo|open|queued|cancelled|canceled|aborted|stale|timeout|removed|deleted|dihapus|merged|superseded|duplicate|duplikat|skipped|obsolete|deprecated|archived|dropped)(?:\s*[:\/-]\s*.{0,40})?$/i.test(cleaned);
 }
 
 function extractTrackerRowInfo(row) {
@@ -396,6 +449,7 @@ function extractTrackerRowInfo(row) {
   if (!id) return null;
 
   // Status lives in its own cell (prefer pure status cell scanning right-to-left, never description prose!)
+  // IMPORTANT: If a table row has NO status cell at all (e.g., an ownership/assignment summary table), return status: null so callers ignore it!
   let status = null;
   let statusIdx = -1;
   for (let i = cells.length - 1; i > idIdx; i--) {
@@ -411,7 +465,7 @@ function extractTrackerRowInfo(row) {
   if (!status && cells.length > idIdx + 1) {
     // Fallback: inspect only the last cell (avoiding description cell) if it holds a status emoji
     const last = cells[cells.length - 1];
-    if (/(?:🟢|🔵|🟡|⏳|⛔|❌|🔴|⚠️|🔌)/u.test(last)) {
+    if (/(?:🟢|🔵|🟡|⏳|⛔|❌|🔴|⚠️|🔌|⚪)/u.test(last)) {
       status = parseTaskStatus(last);
       statusIdx = cells.length - 1;
     }
@@ -427,12 +481,12 @@ function extractTrackerRowInfo(row) {
     break;
   }
 
-  return { id, status: status ?? "pending", title };
+  return { id, status, title };
 }
 
 function normalizeClaimStatus(raw) {
   const s = String(raw ?? "active").toLowerCase().trim();
-  if (s === "released" || s === "completed" || s === "done") return "released";
+  if (s === "released" || s === "completed" || s === "done" || s === "removed") return "released";
   if (s === "blocked" || s === "failed" || s === "error") return "blocked";
   if (s === "interrupted" || s === "disconnected" || s === "stale") return "interrupted";
   return "active";
@@ -443,7 +497,8 @@ function taskKey(folder, id) {
 }
 
 function isUnfinishedStatus(status) {
-  return String(status ?? "pending").toLowerCase() !== "completed";
+  const s = String(status ?? "pending").toLowerCase();
+  return s !== "completed" && s !== "removed";
 }
 
 function readLocalTasksCachePath(info) {
@@ -453,11 +508,21 @@ function readLocalTasksCachePath(info) {
 async function saveTasksCache(info, payload) {
   if (checking()) return;
   try {
+    const digest = JSON.stringify({
+      tasks: payload.tasks,
+      activeFolder: payload.activeFolder,
+      trackers: payload.trackers,
+      gitVersion: payload.gitVersion,
+      deployEnvs: payload.deployEnvs,
+    });
+    const cacheKey = snapshotTargetKey(info);
+    if (lastTasksCacheDigest.get(cacheKey) === digest) return;
     const base = imdoBase(info);
     await ensureDir(base);
     const path = readLocalTasksCachePath(info);
     const prev = await readTextFile(path).catch(() => null);
     await writeTextFile(path, JSON.stringify(payload, null, 2) + "\n", prev ?? null);
+    lastTasksCacheDigest.set(cacheKey, digest);
   } catch {
     // ignore local cache write errors
   }
@@ -534,9 +599,9 @@ async function scanTasks(info) {
               00-master-tracker-*|.*) continue ;;
             esac
             TITLE=$(head -n 15 "$t" | grep -m 1 '^#' | sed 's/^#\\+ *//' | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
-            STATUS=$(head -n 45 "$t" | grep -iE '^\\s*(\\*\\*)?Status(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Status(\\*\\*)?\\s*\\|' 2>/dev/null | grep -viE 'sebelumnya|previous|transition|aturan|rule' | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
-            ASSIGNEE=$(head -n 45 "$t" | grep -iE '^\\s*(\\*\\*)?Assignee(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Assignee(\\*\\*)?\\s*\\|' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
-            BLOCKER=$(head -n 65 "$t" | grep -iE '^\\s*(\\*\\*)?(Blocker|Tertahan|Alasan|Reason)(\\*\\*)?\\s*[:|]' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" | cut -c1-160 || true)
+            STATUS=$(head -n 45 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?Status(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Status(\\*\\*)?\\s*\\|' 2>/dev/null | grep -viE 'sebelumnya|previous|transition|aturan|rule' | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
+            ASSIGNEE=$(head -n 45 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?Assignee(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Assignee(\\*\\*)?\\s*\\|' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
+            BLOCKER=$(head -n 65 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?(Blocker|Tertahan|Alasan|Reason)(\\*\\*)?\\s*[:|]' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" | cut -c1-160 || true)
             printf 'TASK_ROW%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$FN_IMP" "$SEP" "$t" "$SEP" "$FN" "$SEP" "$TITLE" "$SEP" "$STATUS" "$SEP" "$ASSIGNEE" "$SEP" "$BLOCKER"
           done
         fi
@@ -594,11 +659,12 @@ async function scanTasks(info) {
         const imp = (parts[1] ?? "").trim();
         const row = parts.slice(2).join(SEP);
         const infoRow = extractTrackerRowInfo(row);
-        if (infoRow && imp) {
+        // Ignore markdown table rows without an explicit status column (e.g., assignment summary tables!)
+        if (infoRow && infoRow.status && imp) {
           const k = taskKey(imp, infoRow.id);
           const prev = trackerEntries.get(k);
-          // Never let a later "completed" row silently overwrite an unfinished row for the same ID in the same folder!
-          if (!prev || (prev.status === "completed" && infoRow.status !== "completed")) {
+          // Never let a later "completed"/"removed" row overwrite an active/unfinished checklist row for the same ID!
+          if (!prev || (!isUnfinishedStatus(prev.status) && isUnfinishedStatus(infoRow.status))) {
             trackerEntries.set(k, { ...infoRow, imp });
           } else if (!prev.title && infoRow.title) {
             trackerEntries.set(k, { ...prev, title: infoRow.title });
@@ -623,8 +689,9 @@ async function scanTasks(info) {
           .replace(/`/g, "")
           .trim();
         const cleanStatusLine = rawStatus
-          .replace(/^\|?\s*\*{0,2}Status\*{0,2}\s*[:|]\s*/i, "")
+          .replace(/^\s*[-*•]?\s*\|?\s*\*{0,2}Status\*{0,2}\s*[:|]\s*/i, "")
           .replace(/\|.*$/, "")
+          .replace(/[`*]/g, "")
           .trim();
         const fileStatus = cleanStatusLine ? parseTaskStatus(cleanStatusLine) : null;
         const trackerInfo = trackerEntries.get(taskKey(imp, id)) ?? null;
@@ -633,11 +700,11 @@ async function scanTasks(info) {
 
         let status = fileStatus ?? trackerStatus ?? "pending";
         let statusMismatch = false;
-        // Strict completion gate: if EITHER file OR tracker says NOT completed, NEVER treat as completed!
+        // Strict completion gate: if EITHER file OR tracker says NOT completed/removed, NEVER treat as completed!
         if (fileStatus && trackerStatus && fileStatus !== trackerStatus) {
-          if (fileStatus === "completed" || trackerStatus === "completed") {
+          if ((fileStatus === "completed" || fileStatus === "removed") !== (trackerStatus === "completed" || trackerStatus === "removed")) {
             statusMismatch = true;
-            status = fileStatus !== "completed" ? fileStatus : trackerStatus;
+            status = isUnfinishedStatus(fileStatus) ? fileStatus : trackerStatus;
           } else if (fileStatus === "blocked" || trackerStatus === "blocked") {
             status = "blocked";
           } else if (fileStatus === "interrupted" || trackerStatus === "interrupted") {
@@ -648,7 +715,7 @@ async function scanTasks(info) {
         }
 
         const blockerClean = rawBlocker
-          .replace(/^\|?\s*\*{0,2}(?:Blocker|Tertahan|Alasan|Reason)\*{0,2}\s*[:|]\s*/i, "")
+          .replace(/^\s*[-*•]?\s*\|?\s*\*{0,2}(?:Blocker|Tertahan|Alasan|Reason)\*{0,2}\s*[:|]\s*/i, "")
           .replace(/\|.*$/, "")
           .replace(/\*+/g, "")
           .trim();
@@ -700,9 +767,11 @@ async function scanTasks(info) {
     const seenKeys = new Set(fileTasks.map((t) => taskKey(t.folder, t.id)));
     const folderNameByImp = new Map(impDirs.map((d) => [d.imp, d.folderName]));
 
-    // Synthesize tasks that appear in Master Tracker without a matching .md file!
+    // Synthesize ONLY UNFINISHED tasks that appear in Master Tracker without a matching .md file!
+    // (Never resurrect ⚪ REMOVED / 🟢 COMPLETED rows whose task file was intentionally deleted/archived.)
     for (const [k, te] of trackerEntries.entries()) {
       if (seenKeys.has(k)) continue;
+      if (!isUnfinishedStatus(te.status)) continue;
       seenKeys.add(k);
       const folderName = folderNameByImp.get(te.imp) ?? te.imp.split("/").pop() ?? "tracker";
       const lockInfo = locks.get(k) ?? null;
@@ -793,8 +862,22 @@ async function scanTasks(info) {
     await saveTasksCache(info, result);
     return result;
   } catch (err) {
-    const cached = await loadTasksCache(info);
     const msg = String(err?.message ?? err ?? "Connection lost").slice(0, 140);
+    const isExecBusy = /execs?\s+are\s+running\s+already|too\s+many\s+exec|exec\s+limit/i.test(msg);
+    const cached = await loadTasksCache(info);
+    if (isExecBusy && lastGoodSnapshot && lastGoodSnapshotKey === snapshotTargetKey(info)) {
+      return {
+        tasks: lastGoodSnapshot.tasks ?? [],
+        activeFolder: lastGoodSnapshot.activeFolder ?? null,
+        trackers: lastGoodSnapshot.trackers ?? [],
+        gitVersion: lastGoodSnapshot.state?.current_version ?? null,
+        deployEnvs: lastGoodSnapshot.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
+        scanOffline: false,
+        scanBusy: true,
+        scanError: null,
+        lastScanAt: lastGoodSnapshot.lastScanAt ?? null,
+      };
+    }
     if (cached) {
       return {
         tasks: cached.tasks ?? [],
@@ -802,8 +885,9 @@ async function scanTasks(info) {
         trackers: cached.trackers ?? [],
         gitVersion: cached.gitVersion ?? null,
         deployEnvs: cached.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
-        scanOffline: true,
-        scanError: msg,
+        scanOffline: !isExecBusy,
+        scanBusy: isExecBusy,
+        scanError: isExecBusy ? null : msg,
         lastScanAt: cached.lastScanAt ?? null,
       };
     }
@@ -813,8 +897,9 @@ async function scanTasks(info) {
       trackers: [],
       gitVersion: null,
       deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
-      scanOffline: true,
-      scanError: msg,
+      scanOffline: !isExecBusy,
+      scanBusy: isExecBusy,
+      scanError: isExecBusy ? null : msg,
       lastScanAt: null,
     };
   }
@@ -889,7 +974,9 @@ function reconcileTasksWithState(scannedTasks = [], claims = [], workers = [], c
     }
   }
 
-  // 2. Non-idle workers holding current_task keep it visible & non-completed
+  // 2. Non-idle workers holding current_task:
+  //    - If worker holds a completed/removed task WITHOUT any active lock or claim, DO NOT reopen it as WORKING!
+  //    - If worker holds a missing task WITHOUT any active lock or claim, flag as stale/interrupted with a 1-click LEPAS action!
   for (const w of workers) {
     if (!w || !w.current_task) continue;
     const ws = String(w.status ?? "idle").toLowerCase();
@@ -903,12 +990,19 @@ function reconcileTasksWithState(scannedTasks = [], claims = [], workers = [], c
     const match = tasks.find((t) => t.id.toUpperCase() === tid && isUnfinishedStatus(t.status))
       ?? tasks.find((t) => t.id.toUpperCase() === tid);
     if (match) {
-      if (match.status === "completed") {
-        match.status = mapped;
-        match.statusMismatch = true;
-        match.blockerReason = match.blockerReason || `${w.name} masih tercatat memegang task ini (${ws})`;
+      if (match.status === "completed" || match.status === "removed") {
+        // Only reopen a completed/removed task if backed by a REAL lock, unreleased claim, or explicit blocked/interrupted status!
+        if (match.locked || match.unreleasedClaim || mapped === "blocked" || mapped === "interrupted") {
+          match.status = mapped;
+          match.statusMismatch = true;
+          match.staleWorker = w.name;
+          match.blockerReason = match.blockerReason || `${w.name} masih tercatat memegang task ini (${ws})`;
+        } else {
+          match.staleWorker = w.name;
+        }
       } else if (mapped === "blocked" && match.status !== "blocked") {
         match.status = "blocked";
+        match.staleWorker = w.name;
         match.blockerReason = match.blockerReason || w.current_title || `${w.name} blocked`;
       }
     } else if (/^[A-Z][A-Z0-9_-]*$/i.test(tid)) {
@@ -918,7 +1012,7 @@ function reconcileTasksWithState(scannedTasks = [], claims = [], workers = [], c
         id: tid,
         track,
         title: w.current_title || `Assigned to ${w.name}`,
-        status: mapped,
+        status: mapped === "blocked" ? "blocked" : "interrupted",
         assignee: w.name,
         path: "",
         fileName: "",
@@ -930,7 +1024,9 @@ function reconcileTasksWithState(scannedTasks = [], claims = [], workers = [], c
         lockAgeSec: 0,
         statusMismatch: false,
         unreleasedClaim: false,
-        blockerReason: w.current_title || `${w.name} berstatus ${ws}`,
+        staleWorker: w.name,
+        workerId: w.id,
+        blockerReason: `${w.name} masih tercatat memegang ${tid} di workers.json (tanpa file/lock/claim aktif) — klik LEPAS jika sudah selesai.`,
         synthetic: true,
         source: "worker",
       });
@@ -1026,57 +1122,98 @@ export function detectOverlaps(claims = [], workers = []) {
   return found;
 }
 
-/** Loads complete harness snapshot from disk & merges live Herdr sessions. */
-export async function loadSnapshot() {
+/** Loads complete harness snapshot from disk & merges live Herdr sessions (deduped + cross-view locked!). */
+export async function loadSnapshot(opts = {}) {
+  const force = Boolean(opts.force);
   const info = resolveProjectDir();
-  const base = imdoBase(info);
-  const [notesRes, discRes, workersRes, claimsRes, conflictsRes, stateRes, scanned] = await Promise.all([
-    readJsonWithRemote(info, "notes.json", defaultNotes()),
-    readJsonWithRemote(info, "discussions.json", defaultDiscussions()),
-    readJsonWithRemote(info, "workers.json", { version: 1, workers: defaultWorkers() }),
-    readJsonWithRemote(info, "claims.json", { version: 1, claims: [] }),
-    readJsonWithRemote(info, "conflicts.json", { version: 1, conflicts: [] }),
-    readJsonWithRemote(info, "state.json", defaultState()),
-    scanTasks(info),
-  ]);
+  const key = snapshotTargetKey(info);
+  const ownerId = opts.owner || "default";
 
-  const notes = Array.isArray(notesRes.data?.notes) ? notesRes.data.notes : [];
-  const discussions = applyPendingOptions(info?.machine ?? null, normalizeDiscussions(discRes.data));
-  const rawWorkers = Array.isArray(workersRes.data?.workers) && workersRes.data.workers.length > 0
-    ? workersRes.data.workers
-    : defaultWorkers();
-  const claims = Array.isArray(claimsRes.data?.claims) ? claimsRes.data.claims : [];
-  const storedConflicts = Array.isArray(conflictsRes.data?.conflicts) ? conflictsRes.data.conflicts : [];
-  const autoOverlaps = detectOverlaps(claims, rawWorkers);
-  const mergedConflictIds = new Set(storedConflicts.map((c) => c.id));
-  const conflicts = [
-    ...storedConflicts,
-    ...autoOverlaps.filter((a) => !mergedConflictIds.has(a.id)),
-  ];
-  const tasks = reconcileTasksWithState(scanned.tasks ?? [], claims, rawWorkers, conflicts);
-  const unreleasedClaims = claims.filter((c) => c && normalizeClaimStatus(c.status) !== "released");
-  const state = { ...defaultState(), ...(stateRes.data ?? {}) };
-  if (scanned.gitVersion) state.current_version = scanned.gitVersion;
+  // Return fresh in-memory snapshot within 3.5s unless forced (prevents burst storms).
+  if (!force && lastGoodSnapshot && lastGoodSnapshotKey === key && Date.now() - lastGoodSnapshotAt < 3500) {
+    return lastGoodSnapshot;
+  }
 
-  return {
-    info,
-    base,
-    notes,
-    discussions,
-    workers: rawWorkers,
-    claims,
-    unreleasedClaims,
-    conflicts,
-    state,
-    tasks,
-    activeFolder: scanned.activeFolder,
-    trackers: scanned.trackers,
-    deployEnvs: scanned.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
-    scanOffline: Boolean(scanned.scanOffline),
-    scanError: scanned.scanError ?? null,
-    lastScanAt: scanned.lastScanAt ?? null,
-    loadedAt: Date.now(),
-  };
+  // Coalesce concurrent calls in the same JS realm onto a single Promise!
+  if (inflightSnapshot && inflightSnapshotKey === key) {
+    return inflightSnapshot;
+  }
+
+  // Cross-view lease prevents 7 mounted views from firing concurrent remote SSH execs!
+  const acquired = force ? true : tryAcquirePollLock(ownerId);
+  if (!acquired) {
+    return getSharedSnapshot() ?? lastGoodSnapshot;
+  }
+
+  inflightSnapshotKey = key;
+  inflightSnapshot = (async () => {
+    try {
+      const base = imdoBase(info);
+      const [notesRes, discRes, workersRes, claimsRes, conflictsRes, stateRes, scanned] = await Promise.all([
+        readJsonWithRemote(info, "notes.json", defaultNotes()),
+        readJsonWithRemote(info, "discussions.json", defaultDiscussions()),
+        readJsonWithRemote(info, "workers.json", { version: 1, workers: defaultWorkers() }),
+        readJsonWithRemote(info, "claims.json", { version: 1, claims: [] }),
+        readJsonWithRemote(info, "conflicts.json", { version: 1, conflicts: [] }),
+        readJsonWithRemote(info, "state.json", defaultState()),
+        scanTasks(info),
+      ]);
+
+      const notes = Array.isArray(notesRes.data?.notes) ? notesRes.data.notes : [];
+      const discussions = applyPendingOptions(info?.machine ?? null, normalizeDiscussions(discRes.data));
+      const rawWorkers = Array.isArray(workersRes.data?.workers) && workersRes.data.workers.length > 0
+        ? workersRes.data.workers
+        : defaultWorkers();
+      const claims = Array.isArray(claimsRes.data?.claims) ? claimsRes.data.claims : [];
+      const storedConflicts = Array.isArray(conflictsRes.data?.conflicts) ? conflictsRes.data.conflicts : [];
+      const autoOverlaps = detectOverlaps(claims, rawWorkers);
+      const mergedConflictIds = new Set(storedConflicts.map((c) => c.id));
+      const conflicts = [
+        ...storedConflicts,
+        ...autoOverlaps.filter((a) => !mergedConflictIds.has(a.id)),
+      ];
+      const tasks = reconcileTasksWithState(scanned.tasks ?? [], claims, rawWorkers, conflicts);
+      const unreleasedClaims = claims.filter((c) => c && normalizeClaimStatus(c.status) !== "released");
+      const state = { ...defaultState(), ...(stateRes.data ?? {}) };
+      if (scanned.gitVersion) state.current_version = scanned.gitVersion;
+
+      const snap = {
+        info,
+        base,
+        notes,
+        discussions,
+        workers: rawWorkers,
+        claims,
+        unreleasedClaims,
+        conflicts,
+        state,
+        tasks,
+        activeFolder: scanned.activeFolder,
+        trackers: scanned.trackers,
+        deployEnvs: scanned.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
+        scanOffline: Boolean(scanned.scanOffline),
+        scanBusy: Boolean(scanned.scanBusy),
+        scanError: scanned.scanError ?? null,
+        lastScanAt: scanned.lastScanAt ?? null,
+        loadedAt: Date.now(),
+      };
+      if (!snap.scanOffline && !snap.scanBusy) {
+        lastGoodSnapshot = snap;
+        lastGoodSnapshotKey = key;
+        lastGoodSnapshotAt = Date.now();
+      }
+      if (!snap.scanBusy) {
+        publishSnapshot(snap);
+      }
+      return snap;
+    } finally {
+      inflightSnapshot = null;
+      inflightSnapshotKey = "";
+      releasePollLock(ownerId);
+    }
+  })();
+
+  return inflightSnapshot;
 }
 
 function machineOfAddress(addr) {
@@ -1152,9 +1289,10 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       pane = p?.pane ?? null;
       liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedTerm.title || w.current_title || "Active terminal");
     } else if (assignedTask) {
-      status = assignedTask.status === "in_progress" ? "working" : (assignedTask.status === "blocked" || assignedTask.status === "interrupted" ? "blocked" : status);
+      status = assignedTask.status === "in_progress" ? "working" : (assignedTask.status === "blocked" || assignedTask.status === "interrupted" ? "blocked" : "idle");
       liveTitle = `${assignedTask.id} · ${assignedTask.title}`;
     } else {
+      status = "idle";
       terminal = null;
     }
 
@@ -1218,10 +1356,11 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
   const tB = tasks.filter((t) => t.track === "B");
   const tC = tasks.filter((t) => t.track === "C");
   const trackStatus = (list, fallback) => {
-    if (list.length === 0) return snapshot?.scanOffline ? "blocked" : (fallback ?? "idle");
-    if (list.some((x) => x.status === "blocked" || x.status === "interrupted")) return "blocked";
-    if (list.some((x) => x.status === "in_progress")) return "working";
-    if (list.every((x) => x.status === "completed")) return snapshot?.scanOffline ? "blocked" : "done";
+    const active = list.filter((x) => x.status !== "removed");
+    if (active.length === 0) return snapshot?.scanOffline ? "blocked" : (fallback ?? "idle");
+    if (active.some((x) => x.status === "blocked" || x.status === "interrupted")) return "blocked";
+    if (active.some((x) => x.status === "in_progress")) return "working";
+    if (active.every((x) => x.status === "completed")) return snapshot?.scanOffline ? "blocked" : "done";
     return "pending";
   };
 
@@ -1239,7 +1378,8 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
   const primaryOf = (list) => list.find((w) => w.status === "working") ?? list[0] ?? null;
 
   const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
-  const allDone = !snapshot?.scanOffline && tasks.length > 0 && tasks.every((t) => t.status === "completed") && unreleasedClaims.length === 0;
+  const activeTasks = tasks.filter((t) => t.status !== "removed");
+  const allDone = !snapshot?.scanOffline && activeTasks.length > 0 && activeTasks.every((t) => t.status === "completed") && unreleasedClaims.length === 0;
 
   return [
     {

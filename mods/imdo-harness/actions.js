@@ -1,4 +1,4 @@
-import { run, hc, exec, notify, shared, setShared, agents, spaces, openOverlay } from "herdr";
+import { run, hc, exec, notify, shared, setShared, agents, spaces, openOverlay, pickFiles } from "herdr";
 import { writeImdoJson, bumpRev, setPendingOption, clearPendingOptionsFor, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
 import { resolveModelForTrack, shortModelLabel, getQuota, refreshQuota, refreshModels } from "./quota.js";
 import { formatResetCountdown } from "./ui.js";
@@ -78,7 +78,7 @@ export function requestDeployConfirm(mode, snapshot, envOverride = null) {
     kind: "dialog",
     modal: true,
     width: 480,
-    height: 410,
+    height: 448,
     props: {
       role: "dialog",
       kind: "confirm_deploy",
@@ -100,7 +100,14 @@ export function requestDeployConfirm(mode, snapshot, envOverride = null) {
 
 export function getNoteDraft() {
   const d = shared(NOTE_DRAFT_KEY);
-  return d && typeof d === "object" ? { title: String(d.title ?? ""), body: String(d.body ?? ""), priority: String(d.priority ?? "med") } : { title: "", body: "", priority: "med" };
+  return d && typeof d === "object"
+    ? {
+        title: String(d.title ?? ""),
+        body: String(d.body ?? ""),
+        priority: String(d.priority ?? "med"),
+        attachments: Array.isArray(d.attachments) ? d.attachments : [],
+      }
+    : { title: "", body: "", priority: "med", attachments: [] };
 }
 
 export function saveNoteDraft(patch) {
@@ -109,12 +116,320 @@ export function saveNoteDraft(patch) {
 }
 
 export function clearNoteDraft() {
-  setShared(NOTE_DRAFT_KEY, { title: "", body: "", priority: "med", updatedAt: 0 });
+  setShared(NOTE_DRAFT_KEY, { title: "", body: "", priority: "med", attachments: [], updatedAt: 0 });
 }
 
 export function hasNoteDraft() {
   const d = getNoteDraft();
-  return Boolean(d.title.trim() || d.body.trim());
+  return Boolean(d.title.trim() || d.body.trim() || (Array.isArray(d.attachments) && d.attachments.length > 0));
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg)$/i;
+
+function localAttachmentsDir(snapshot) {
+  const info = snapshot?.info;
+  if (!info) return null;
+  return info.remote ? `${info.dir}/attachments` : `${info.dir}/.imdo/attachments`;
+}
+
+/** Copies a local image file into local attachments dir AND uploads it to VPS remote (.imdo/attachments/) when remote! */
+export async function attachLocalImage(localSrcPath, snapshot, displayName = null) {
+  const src = String(localSrcPath ?? "").trim();
+  if (!src) return { ok: false, reason: "empty_path" };
+  const origName = (displayName || src.split("/").pop() || "image.png").replace(/[^a-zA-Z0-9._-]/g, "_");
+  const extMatch = origName.match(/\.([a-zA-Z0-9]+)$/);
+  const ext = (extMatch ? extMatch[1] : "png").toLowerCase();
+  if (!IMAGE_EXT_RE.test(`.${ext}`)) {
+    return { ok: false, reason: "not_image" };
+  }
+  const localDir = localAttachmentsDir(snapshot);
+  if (!localDir) return { ok: false, reason: "no_dir" };
+
+  const uniqueName = `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}.${ext}`;
+  const localDst = `${localDir}/${uniqueName}`;
+  let sizeBytes = 0;
+
+  try {
+    const cpRes = await exec(
+      "bash",
+      [
+        "-c",
+        'mkdir -p "$2" && cp -f "$1" "$3" && (stat -c %s "$3" 2>/dev/null || wc -c < "$3")',
+        "_",
+        src,
+        localDir,
+        localDst,
+      ],
+      { timeout: 10000 }
+    );
+    if (typeof cpRes.code === "number" && cpRes.code !== 0) {
+      return { ok: false, reason: (cpRes.stderr || "copy_failed").trim() };
+    }
+    sizeBytes = parseInt(String(cpRes.stdout ?? "0").trim(), 10) || 0;
+  } catch (e) {
+    return { ok: false, reason: String(e?.message ?? e).slice(0, 100) };
+  }
+
+  const info = snapshot?.info;
+  let remotePath = localDst;
+  let uploaded = true;
+  if (info?.remote && info?.machine && info?.remoteFolder) {
+    const rDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/attachments`;
+    remotePath = `${rDir}/${uniqueName}`;
+    try {
+      const upRes = await exec(
+        "bash",
+        [
+          "-c",
+          'B64=$(base64 -w0 < "$4"); hc exec --on "$1" "mkdir -p \'$2\' && printf \'%s\' \'$B64\' | base64 -d > \'$2/$3\'"',
+          "_",
+          info.machine,
+          rDir,
+          uniqueName,
+          localDst,
+        ],
+        { timeout: 25000 }
+      );
+      if (typeof upRes.code === "number" && upRes.code !== 0) {
+        uploaded = false;
+        remotePath = localDst;
+      }
+    } catch {
+      uploaded = false;
+      remotePath = localDst;
+    }
+  }
+
+  return {
+    ok: true,
+    attachment: {
+      id: `ATT-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`.toUpperCase(),
+      name: origName,
+      filename: uniqueName,
+      path: remotePath,
+      local_path: localDst,
+      size: sizeBytes,
+      remote: Boolean(info?.remote && uploaded),
+      uploaded,
+      created_at: new Date().toISOString(),
+    },
+  };
+}
+
+/** Opens the local OS file picker (even when connected to a remote VPS!) and uploads chosen images. */
+export async function pickImagesForNote(snapshot) {
+  let picked = null;
+  try {
+    picked = await pickFiles({ prompt: "Pilih Gambar", multiple: true });
+  } catch (e) {
+    notify({ title: "Gagal membuka browser file", body: String(e?.message ?? e).slice(0, 90), level: "error", timeout: 3500 });
+    return [];
+  }
+  if (!Array.isArray(picked) || picked.length === 0) return [];
+
+  const added = [];
+  let skipped = 0;
+  let failed = 0;
+  for (const fp of picked) {
+    const res = await attachLocalImage(fp, snapshot);
+    if (res.ok && res.attachment) added.push(res.attachment);
+    else if (res.reason === "not_image") skipped += 1;
+    else failed += 1;
+  }
+  if (added.length > 0) {
+    const vpsCount = added.filter((a) => a.remote).length;
+    notify({
+      title: `${added.length} gambar dilampirkan`,
+      body: vpsCount > 0 ? `${vpsCount} diupload ke VPS (.imdo/attachments/).` : "Disimpan di .imdo/attachments/.",
+      level: "success",
+      timeout: 2800,
+    });
+  } else if (skipped > 0) {
+    notify({ title: "File bukan gambar", body: "Pilih file .png / .jpg / .webp / .gif / .svg.", level: "warning", timeout: 3000 });
+  } else if (failed > 0) {
+    notify({ title: "Gagal melampirkan gambar", body: "Cek izin file atau koneksi VPS.", level: "error", timeout: 3500 });
+  }
+  return added;
+}
+
+/** Checks local Wayland/X11 clipboard for an image (silent when clipboard only holds text so Ctrl+V text paste keeps working!). */
+export async function pasteImageFromClipboard(snapshot, { silentIfNoImage = true } = {}) {
+  const localDir = localAttachmentsDir(snapshot);
+  if (!localDir) return { ok: false, reason: "no_dir" };
+
+  const script = `
+    set -u
+    OUT_DIR="$1"
+    mkdir -p "$OUT_DIR"
+    MIME=""
+    EXT="png"
+    TMP=""
+    if command -v wl-paste >/dev/null 2>&1; then
+      TYPES=$(wl-paste --list-types 2>/dev/null || true)
+      for t in image/png image/jpeg image/webp image/gif; do
+        if printf '%s\\n' "$TYPES" | grep -qx "$t"; then
+          MIME="$t"
+          break
+        fi
+      done
+      if [ -n "$MIME" ]; then
+        case "$MIME" in
+          image/jpeg) EXT="jpg" ;;
+          image/webp) EXT="webp" ;;
+          image/gif) EXT="gif" ;;
+          *) EXT="png" ;;
+        esac
+        TMP="$OUT_DIR/.paste-$$.$EXT"
+        if ! wl-paste --type "$MIME" > "$TMP" 2>/dev/null || [ ! -s "$TMP" ]; then
+          rm -f "$TMP"
+          echo "NO_IMAGE"
+          exit 0
+        fi
+      fi
+    fi
+    if [ -z "$TMP" ] && command -v xclip >/dev/null 2>&1; then
+      TYPES=$(xclip -selection clipboard -t TARGETS -o 2>/dev/null || true)
+      for t in image/png image/jpeg image/webp image/gif; do
+        if printf '%s\\n' "$TYPES" | grep -qx "$t"; then
+          MIME="$t"
+          break
+        fi
+      done
+      if [ -n "$MIME" ]; then
+        case "$MIME" in
+          image/jpeg) EXT="jpg" ;;
+          image/webp) EXT="webp" ;;
+          image/gif) EXT="gif" ;;
+          *) EXT="png" ;;
+        esac
+        TMP="$OUT_DIR/.paste-$$.$EXT"
+        if ! xclip -selection clipboard -t "$MIME" -o > "$TMP" 2>/dev/null || [ ! -s "$TMP" ]; then
+          rm -f "$TMP"
+          echo "NO_IMAGE"
+          exit 0
+        fi
+      fi
+    fi
+    if [ -z "$TMP" ]; then
+      echo "NO_IMAGE"
+      exit 0
+    fi
+    echo "OK||$TMP||clipboard.$EXT"
+  `;
+  try {
+    const res = await exec("bash", ["-c", script, "_", localDir], { timeout: 8000 });
+    const line = String(res.stdout ?? "").trim().split("\n").pop() || "";
+    if (!line.startsWith("OK||")) {
+      if (!silentIfNoImage) {
+        notify({ title: "Clipboard tidak berisi gambar", body: "Copy screenshot/gambar dulu lalu tekan Ctrl+V.", level: "info", timeout: 2500 });
+      }
+      return { ok: false, reason: "no_image" };
+    }
+    const [, tmpPath, dispName] = line.split("||");
+    const attached = await attachLocalImage(tmpPath, snapshot, dispName || "clipboard.png");
+    await exec("rm", ["-f", tmpPath], { timeout: 3000 }).catch(() => {});
+    if (attached.ok && attached.attachment) {
+      notify({
+        title: "Gambar dari clipboard dilampirkan",
+        body: attached.attachment.remote ? "Langsung diupload ke VPS (.imdo/attachments/)." : "Disimpan ke .imdo/attachments/.",
+        level: "success",
+        timeout: 2600,
+      });
+    }
+    return attached;
+  } catch (e) {
+    if (!silentIfNoImage) {
+      notify({ title: "Gagal membaca clipboard", body: String(e?.message ?? e).slice(0, 90), level: "error", timeout: 3000 });
+    }
+    return { ok: false, reason: String(e?.message ?? e).slice(0, 90) };
+  }
+}
+
+export async function openAttachmentLocal(att) {
+  const target = att?.local_path || (!att?.remote ? att?.path : null);
+  if (!target) {
+    notify({ title: "Gambar hanya ada di VPS", body: String(att?.path || ""), level: "info", timeout: 3000 });
+    return;
+  }
+  await exec("xdg-open", [target], { timeout: 4000 }).catch(() => {});
+}
+
+async function cleanupAttachmentFiles(attachments, snapshot) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return;
+  const info = snapshot?.info;
+  const localPaths = [];
+  const remoteNames = [];
+  for (const a of attachments) {
+    if (!a) continue;
+    if (a.local_path) localPaths.push(String(a.local_path));
+    if (info?.remote && a.filename && /^[a-zA-Z0-9._-]+$/.test(String(a.filename))) {
+      remoteNames.push(String(a.filename));
+    }
+  }
+  if (localPaths.length > 0) {
+    await exec("rm", ["-f", ...localPaths], { timeout: 5000 }).catch(() => {});
+  }
+  if (info?.remote && info?.machine && info?.remoteFolder && remoteNames.length > 0) {
+    const rDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/attachments`;
+    const quoted = remoteNames.map((n) => `'${rDir}/${n}'`).join(" ");
+    await exec("bash", ["-c", `hc exec --on "$1" "rm -f ${quoted}"`, "_", info.machine], { timeout: 8000 }).catch(() => {});
+  }
+}
+
+/** Clears released/completed/planned notes (and their planned discussions + attachments). Keeps fresh raw/discussing notes unless includeRaw=true! */
+export async function clearReleasedNotes(snapshot, { includeRaw = false, reason = "Release selesai" } = {}) {
+  if (!snapshot) return { clearedNotes: 0, clearedDiscs: 0 };
+  const notes = Array.isArray(snapshot.notes) ? snapshot.notes : [];
+  const discs = Array.isArray(snapshot.discussions) ? snapshot.discussions : [];
+
+  const isRemovableNote = (n) => {
+    const st = String(n?.status ?? "raw").toLowerCase();
+    return includeRaw ? true : (st === "done" || st === "planned");
+  };
+  const removedNotes = notes.filter(isRemovableNote);
+  const keptNotes = notes.filter((n) => !isRemovableNote(n));
+  const removedNoteIds = new Set(removedNotes.map((n) => n.id));
+
+  const isRemovableDisc = (d) => {
+    if (includeRaw) return true;
+    const st = String(d?.status ?? "").toLowerCase();
+    return st === "planned" || (d.note_id && removedNoteIds.has(d.note_id));
+  };
+  const removedDiscs = discs.filter(isRemovableDisc);
+  const keptDiscs = discs.filter((d) => !isRemovableDisc(d));
+
+  if (removedNotes.length === 0 && removedDiscs.length === 0) {
+    return { clearedNotes: 0, clearedDiscs: 0 };
+  }
+
+  snapshot.notes = keptNotes;
+  snapshot.discussions = keptDiscs;
+  await Promise.all([
+    writeImdoJson("notes.json", { version: 1, notes: keptNotes }, snapshot.info),
+    writeImdoJson("discussions.json", { version: 1, discussions: keptDiscs }, snapshot.info),
+  ]);
+
+  const toDeleteAtts = removedNotes.flatMap((n) => (Array.isArray(n.attachments) ? n.attachments : []));
+  if (toDeleteAtts.length > 0) {
+    await cleanupAttachmentFiles(toDeleteAtts, snapshot);
+  }
+
+  await appendEvent(
+    {
+      kind: "note",
+      worker: "system",
+      status: "completed",
+      message: `${reason}: cleared ${removedNotes.length} notes & ${removedDiscs.length} discussions (${keptNotes.length} active kept)`,
+    },
+    snapshot
+  );
+  notify({
+    title: `${removedNotes.length} notes lama dibersihkan`,
+    body: keptNotes.length > 0 ? `${keptNotes.length} note aktif/raw tetap aman.` : "Inbox notes kembali bersih.",
+    level: "success",
+    timeout: 3600,
+  });
+  return { clearedNotes: removedNotes.length, clearedDiscs: removedDiscs.length };
 }
 
 export function getRetryQueue() {
@@ -667,19 +982,26 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
     return false;
   }
 
+  const isMissingTrackerFile = Boolean(task.synthetic && task.source === "tracker");
   const isRecovery = Boolean(task.staleLock || task.status === "interrupted" || task.status === "blocked" || task.unreleasedClaim);
-  const recoveryClause = isRecovery
-    ? ` [RECOVERY/RESUME: Task sebelumnya belum selesai (${task.blockerReason || task.status}). Periksa git status/diff, selesaikan blocker/sisa perubahan, dan JANGAN tandai COMPLETED sebelum verifikasi lulus penuh!]`
-    : "";
+  const recoveryClause = isMissingTrackerFile
+    ? ` [SYNC TRACKER: File task ${task.id}-*.md tidak ditemukan, tetapi baris ${task.id} masih terbuka di Master Tracker (${task.path}). JANGAN langsung berhenti tanpa solusi: cek apakah cakupan ${task.id} sudah selesai/digantikan task lain (perbarui baris Master Tracker ke 🟢 COMPLETED atau ⚪ REMOVED), sudah dihapus user (perbarui ke ⚪ REMOVED), atau memang masih harus dikerjakan (buat/sinkronkan file task dulu). Hormati claim aktif worker lain!]`
+    : isRecovery
+      ? ` [RECOVERY/RESUME: Task sebelumnya belum selesai (${task.blockerReason || task.status}). Periksa git status/diff, selesaikan blocker/sisa perubahan, dan JANGAN tandai COMPLETED sebelum verifikasi lulus penuh!]`
+      : "";
   const taskPathHint = task.path ? `Read ${task.path} and ` : "";
-  const prompt = `/do ${task.id} — Worker: ${worker.name} (${worker.label}). ${taskPathHint}execute strictly within Track ${task.track} boundaries.${recoveryClause} Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user. HANYA tandai COMPLETED dan lepas lock/claim setelah seluruh kriteria & verifikasi benar-benar lulus.`;
-  // Persist worker assignment + claim stub
-  const workers = (snapshot.workers ?? []).map((w) =>
-    w.id === worker.id
-      ? { ...w, status: "working", current_task: task.id, current_title: task.title }
-      : w
-  );
-  await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+  const prompt = isMissingTrackerFile
+    ? `Sync ghost tracker entry ${task.id} — Worker: ${worker.name} (${worker.label}).${recoveryClause}`
+    : `/do ${task.id} — Worker: ${worker.name} (${worker.label}). ${taskPathHint}execute strictly within Track ${task.track} boundaries.${recoveryClause} Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user. HANYA tandai COMPLETED dan lepas lock/claim setelah seluruh kriteria & verifikasi benar-benar lulus.`;
+  // Only mark worker as "working" for real tasks (never trap workers on ghost missing-file tracker entries!)
+  if (!isMissingTrackerFile) {
+    const workers = (snapshot.workers ?? []).map((w) =>
+      w.id === worker.id
+        ? { ...w, status: "working", current_task: task.id, current_title: task.title }
+        : w
+    );
+    await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+  }
   const events = [
     { at: new Date().toISOString(), worker: worker.name, node: `track_${task.track.toLowerCase()}`, task: task.id, status: "working", message: `Assigned ${task.id}: ${task.title}` },
     ...(snapshot.state?.events ?? []).slice(0, 29),
@@ -706,6 +1028,105 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
   return true;
 }
 
+export async function dismissTrackerTask(task, snapshot) {
+  if (!task?.folder || !task?.id) return false;
+  const tid = String(task.id).toUpperCase();
+  const targetMachine = snapshot?.info?.remote ? snapshot.info.machine : null;
+  const pyScript = `
+import glob, os, re, sys
+folder, tid = sys.argv[1], sys.argv[2].upper()
+updated = 0
+pat = re.compile(r'^\\s*\\|\\s*[*\\x60\\[\\(\\s]*' + re.escape(tid) + r'\\b', re.IGNORECASE)
+for path in glob.glob(os.path.join(folder, "tasks", "00-master-tracker-*.md")):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.readlines()
+    changed = False
+    for i, line in enumerate(lines):
+        if not pat.match(line):
+            continue
+        if not re.search(r'(PENDING|IN[_\\s-]*PROGRESS|BLOCKED|TERTAHAN|INTERRUPTED|🟡|⏳|🔵|⛔|⚠️)', line, re.IGNORECASE):
+            continue
+        parts = line.rstrip("\\n").split("|")
+        # Update the last non-empty status cell inside the markdown table row
+        for idx in range(len(parts) - 1, -1, -1):
+            cell = parts[idx].strip()
+            if cell and re.search(r'(PENDING|IN[_\\s-]*PROGRESS|BLOCKED|TERTAHAN|INTERRUPTED|🟡|⏳|🔵|⛔|⚠️)', cell, re.IGNORECASE):
+                parts[idx] = " \\x60⚪ REMOVED\\x60 "
+                lines[i] = "|".join(parts) + "\\n"
+                changed = True
+                updated += 1
+                break
+    if changed:
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+print(f"UPDATED={updated}")
+`;
+  try {
+    const res = await exec("python3", ["-c", pyScript, task.folder, tid], {
+      on: targetMachine,
+      timeout: 12000,
+    });
+    const out = String(res.stdout ?? "");
+    const m = out.match(/UPDATED=(\d+)/);
+    const n = m ? parseInt(m[1], 10) : 0;
+    if (n > 0) {
+      await appendEvent(
+        {
+          kind: "task",
+          worker: "User",
+          task: tid,
+          status: "completed",
+          message: `Closed orphan tracker entry ${tid} as REMOVED (${n} row)`,
+        },
+        snapshot
+      );
+      bumpRev();
+      notify({ title: `${tid} ditutup (REMOVED)`, body: "Baris Master Tracker sudah diperbarui — tidak akan muncul lagi.", level: "success", timeout: 3000 });
+      return true;
+    }
+    notify({ title: `Tidak ada baris terbuka untuk ${tid}`, body: "Coba klik Refresh atau cek Master Tracker.", level: "info", timeout: 3000 });
+    return false;
+  } catch (e) {
+    notify({ title: `Gagal menutup ${tid}`, body: String(e?.message ?? e).slice(0, 100), level: "error", timeout: 4000 });
+    return false;
+  }
+}
+
+export async function releaseWorkerTask(workerIdOrName, snapshot) {
+  const target = String(workerIdOrName ?? "").trim().toLowerCase();
+  if (!target) return false;
+  let releasedName = "";
+  let releasedTask = "";
+  const workers = (snapshot.workers ?? []).map((w) => {
+    if (String(w.id ?? "").toLowerCase() === target || String(w.name ?? "").toLowerCase() === target) {
+      releasedName = w.name;
+      releasedTask = w.current_task || "";
+      return { ...w, status: "idle", current_task: null, current_title: null, updated_at: new Date().toISOString() };
+    }
+    return w;
+  });
+  if (!releasedName) return false;
+  snapshot.workers = workers;
+  await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+  await appendEvent(
+    {
+      kind: "task",
+      worker: "User",
+      task: releasedTask || null,
+      status: "completed",
+      message: `Released stale worker assignment: ${releasedName}${releasedTask ? ` (${releasedTask})` : ""}`,
+    },
+    snapshot
+  );
+  notify({
+    title: `${releasedName} dilepas ke IDLE`,
+    body: releasedTask ? `Assignment ${releasedTask} dibersihkan dari workers.json.` : "Status worker direset ke idle.",
+    level: "success",
+    timeout: 2600,
+  });
+  return true;
+}
+
 export async function autoDispatchTasks(snapshot, mergedWorkers) {
   const targetMachine = snapshot?.info?.machine ?? null;
   const qCheck = checkQuotaReady(targetMachine);
@@ -714,13 +1135,12 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
 
   // Auto-assign ONLY runs ready executable tasks (never items waiting for user answers, blocked, stale, or synthetic claims!).
   const blockedOrStale = (snapshot.tasks ?? []).filter((t) => t.status === "blocked" || t.status === "interrupted" || t.staleLock);
+  const abOpenTasks = (snapshot.tasks ?? []).filter((x) => (x.track === "A" || x.track === "B") && x.status !== "completed" && x.status !== "removed");
+  const cWaiting = (snapshot.tasks ?? []).filter((t) => t.track === "C" && t.status === "pending" && !t.synthetic);
   const pending = (snapshot.tasks ?? []).filter((t) => {
     if (t.status !== "pending" || (t.locked && !t.staleLock) || t.synthetic) return false;
     // Skip Track C until all Track A & B tasks of the same run are completed!
-    if (t.track === "C") {
-      const abOpen = (snapshot.tasks ?? []).some((x) => (x.track === "A" || x.track === "B") && x.status !== "completed");
-      if (abOpen) return false;
-    }
+    if (t.track === "C" && abOpenTasks.length > 0) return false;
     return true;
   });
 
@@ -728,14 +1148,16 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
     const waitingMsg =
       snapshot?.scanOffline
         ? "Koneksi ke project terputus — tidak auto-assign dari cache offline."
-        : blockedOrStale.length > 0
-          ? `${blockedOrStale.length} task masih BLOCKED/TERPUTUS (${blockedOrStale.slice(0, 3).map((x) => x.id).join(", ")}) — cek & resume di Kanban.`
-          : awaitingUser.length > 0
-            ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
-            : rawNotes.length > 0
-              ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
-              : "Tidak ada task pending siap jalan.";
-    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: blockedOrStale.length > 0 || snapshot?.scanOffline ? "warning" : "info", timeout: 4500 });
+        : cWaiting.length > 0 && abOpenTasks.length > 0
+          ? `Track C menunggu Track A/B selesai: ${abOpenTasks.slice(0, 4).map((x) => `${x.id}${x.staleWorker ? ` (${x.staleWorker})` : ""}`).join(", ")}.`
+          : blockedOrStale.length > 0
+            ? `${blockedOrStale.length} task masih BLOCKED/TERPUTUS (${blockedOrStale.slice(0, 3).map((x) => x.id).join(", ")}) — cek & resume/lepas di Kanban.`
+            : awaitingUser.length > 0
+              ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
+              : rawNotes.length > 0
+                ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
+                : "Tidak ada task pending siap jalan.";
+    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: blockedOrStale.length > 0 || abOpenTasks.length > 0 || snapshot?.scanOffline ? "warning" : "info", timeout: 4800 });
     return 0;
   }
 
@@ -819,17 +1241,19 @@ export async function retryQueuedTasks(snapshot, mergedWorkers) {
   return ran;
 }
 
-export async function addRawNote({ title, body, priority = "med" }, snapshot) {
+export async function addRawNote({ title, body, priority = "med", attachments = [] }, snapshot) {
   const notes = snapshot.notes ?? [];
   const id = nextId(notes, "N");
   const now = new Date().toISOString();
+  const cleanAtts = Array.isArray(attachments) ? attachments : [];
   const next = {
     id,
-    title: title.trim() || body.trim().slice(0, 60),
+    title: title.trim() || body.trim().slice(0, 60) || (cleanAtts[0]?.name ? `Gambar: ${cleanAtts[0].name}` : "Note"),
     body: body.trim() || title.trim(),
     priority,
     tags: [],
     status: "raw",
+    attachments: cleanAtts,
     discussion_id: null,
     topic_slug: null,
     created_at: now,
@@ -842,7 +1266,7 @@ export async function addRawNote({ title, body, priority = "med" }, snapshot) {
       worker: "User",
       task: id,
       status: "raw",
-      message: `Saved note ${id}: ${next.title}`,
+      message: `Saved note ${id}: ${next.title}${cleanAtts.length > 0 ? ` (${cleanAtts.length} img)` : ""}`,
       prompt: next.body,
     },
     snapshot
@@ -851,13 +1275,20 @@ export async function addRawNote({ title, body, priority = "med" }, snapshot) {
   return next;
 }
 
-export async function updateNote(noteId, { title, body, priority = "med" }, snapshot) {
+export async function updateNote(noteId, { title, body, priority = "med", attachments = null }, snapshot) {
   const now = new Date().toISOString();
   const nextTitle = title.trim() || body.trim().slice(0, 60);
   const nextBody = body.trim() || title.trim();
   const notes = (snapshot.notes ?? []).map((n) =>
     n.id === noteId
-      ? { ...n, title: nextTitle, body: nextBody, priority, updated_at: now }
+      ? {
+          ...n,
+          title: nextTitle || n.title,
+          body: nextBody,
+          priority,
+          attachments: attachments !== null ? attachments : (n.attachments ?? []),
+          updated_at: now,
+        }
       : n
   );
   snapshot.notes = notes;
@@ -877,8 +1308,12 @@ export async function updateNote(noteId, { title, body, priority = "med" }, snap
 }
 
 export async function deleteNote(noteId, snapshot) {
+  const target = (snapshot.notes ?? []).find((n) => n.id === noteId);
   const notes = (snapshot.notes ?? []).filter((n) => n.id !== noteId);
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
+  if (target?.attachments?.length) {
+    await cleanupAttachmentFiles(target.attachments, snapshot);
+  }
 }
 
 export async function resetNoteToRaw(noteId, snapshot) {
@@ -975,7 +1410,11 @@ export async function triggerDiscussForNote(note, snapshot, mergedWorkers) {
     n.id === note.id ? { ...n, status: "discussing", updated_at: new Date().toISOString() } : n
   );
   await writeImdoJson("notes.json", { version: 1, notes }, snapshot.info);
-  const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}. Simpan ke .imdo/discussions.json (format canonical: { "version": 1, "discussions": [{ "id": "${note.id}", "note_id": "${note.id}", "topic": "...", "status": "awaiting_user", "summary": "...", "questions": [{ "id": "${note.id}-Q1", "title": "...", "prompt": "...", "context": "...", "technical_note": "...", "options": [{ "key": "A", "label": "...", "description": "...", "pros": "...", "cons": "...", "recommended": true }], "selected": null }] }] }). WAJIB pakai bahasa Indonesia sederhana yang to the point dan mudah dipahami user, TANPA jargon teknis/nama file/nama variabel di judul, pertanyaan, konteks, maupun deskripsi opsi — tapi JANGAN hilangkan detail penting (perilaku, angka, batasan, kelebihan/kekurangan). Taruh detail teknis/nama file hanya di field technical_note.`;
+  const atts = Array.isArray(note.attachments) ? note.attachments.filter((a) => a && a.path) : [];
+  const attClause = atts.length > 0
+    ? ` Lampiran gambar (WAJIB baca/lihat file gambar ini sebelum analisis): ${atts.map((a) => a.path).join(", ")}.`
+    : "";
+  const prompt = `/discuss ${note.id} — "${note.title}". Catatan mentah user: ${note.body}.${attClause} Simpan ke .imdo/discussions.json (format canonical: { "version": 1, "discussions": [{ "id": "${note.id}", "note_id": "${note.id}", "topic": "...", "status": "awaiting_user", "summary": "...", "questions": [{ "id": "${note.id}-Q1", "title": "...", "prompt": "...", "context": "...", "technical_note": "...", "options": [{ "key": "A", "label": "...", "description": "...", "pros": "...", "cons": "...", "recommended": true }], "selected": null }] }] }). WAJIB pakai bahasa Indonesia sederhana yang to the point dan mudah dipahami user, TANPA jargon teknis/nama file/nama variabel di judul, pertanyaan, konteks, maupun deskripsi opsi — tapi JANGAN hilangkan detail penting (perilaku, angka, batasan, kelebihan/kekurangan). Taruh detail teknis/nama file hanya di field technical_note.`;
   await spawnWorkerSession(analyst, prompt, snapshot, {
     scope: "discuss",
     logKind: "discuss",
@@ -1024,11 +1463,15 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
   });
 }
 
-export async function triggerDeploy(mode, snapshot, mergedWorkers, envOverride = null) {
+export async function triggerDeploy(mode, snapshot, mergedWorkers, envOverride = null, opts = {}) {
   const deployer = pickIdleWorker(mergedWorkers, (w) => w.role === "deployer", { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] });
   const envCfg = resolveDeployEnvs(snapshot);
   const targetEnv = envOverride ?? envCfg.selectedEnv ?? "none";
+  const clearNotes = opts.clearNotes !== false;
   const releaseCmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
+  const clearClause = clearNotes
+    ? " Setelah rilis/deploy selesai, bersihkan notes sebelumnya yang sudah selesai/planned di .imdo/notes.json beserta diskusi planned terkait dan file lampiran di .imdo/attachments/ (pertahankan hanya note raw/discussing baru yang belum masuk rilis ini)."
+    : "";
   const deployStep =
     targetEnv === "dev"
       ? `Setelah rilis siap, jalankan deploy ke DEV menggunakan ${envCfg.devCmd}.`
@@ -1042,7 +1485,7 @@ export async function triggerDeploy(mode, snapshot, mergedWorkers, envOverride =
         ? "Karena target DEV dengan bump, gunakan prerelease/suffix `-dev` (contoh `v2.4-dev`) atau koordinasikan agar tidak bentrok dengan tag rilis PROD."
         : "Gunakan tag versi resmi (`vX.Y` / `vX.Y.Z`) untuk rilis PROD.";
 
-  const unfinished = (snapshot?.tasks ?? []).filter((t) => t.status !== "completed");
+  const unfinished = (snapshot?.tasks ?? []).filter((t) => t.status !== "completed" && t.status !== "removed");
   const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
   const guardNote = snapshot?.scanOffline
     ? " PERINGATAN: Status task sedang offline/stale — WAJIB scan ulang seluruh folder docs/improvements/*_improvements/, .locks/, dan .imdo/claims.json sebelum rilis!"
@@ -1050,7 +1493,7 @@ export async function triggerDeploy(mode, snapshot, mergedWorkers, envOverride =
       ? ` PERINGATAN: Masih ada ${unfinished.length} task belum selesai dan ${unreleasedClaims.length} claim aktif — DILARANG menghapus/merilis topik yang belum 100% COMPLETED dan terverifikasi!`
       : "";
   const label = targetEnv === "none" ? mode.toUpperCase() : `${targetEnv.toUpperCase()}·${mode.toUpperCase()}`;
-  const prompt = `${releaseCmd} [TARGET: ${targetEnv.toUpperCase()}] — Worker: ${deployer.name} (Deployer). ${versionPolicy} ${deployStep}${guardNote} Lakukan pre-flight check lintas SEMUA folder docs/improvements/*_improvements/, tulis CHANGELOG.md dengan bahasa umum non-teknis (DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED tanpa lock/claim tersisa (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS/BLOCKED/INTERRUPTED & .imdo/notes.json aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
+  const prompt = `${releaseCmd} [TARGET: ${targetEnv.toUpperCase()}] — Worker: ${deployer.name} (Deployer). ${versionPolicy} ${deployStep}${guardNote}${clearClause} Lakukan pre-flight check lintas SEMUA folder docs/improvements/*_improvements/, tulis CHANGELOG.md dengan bahasa umum non-teknis (DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED tanpa lock/claim tersisa (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS/BLOCKED/INTERRUPTED aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
 
   await spawnWorkerSession(deployer, prompt, snapshot, {
     scope: "deploy",

@@ -65,7 +65,7 @@ export function renderLogsView(view, t) {
             icon: "refresh",
             h: 26,
             size: 9.5,
-            onClick: (_e, cx) => view.reload(cx),
+            onClick: (_e, cx) => view.reload(cx, { force: true }),
           })
         )
     )
