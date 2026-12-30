@@ -941,6 +941,8 @@ function renderConfirmDeployDialog(view, t, close) {
   const machineLabel = p.machine ? machineAlias(p.machine) : "LOCAL";
   const curVersion = p.currentVersion || "v0.1.0";
   const pendingCount = Number(p.pendingCount ?? 0);
+  const staleWorkerCount = Number(p.staleWorkerCount ?? 0);
+  const staleWorkerIds = Array.isArray(p.staleWorkerIds) ? p.staleWorkerIds : [];
   const totalTasks = Number(p.totalTasks ?? 0);
   const pendingIds = Array.isArray(p.pendingIds) ? p.pendingIds : [];
   const unreleasedClaimsCount = Number(p.unreleasedClaimsCount ?? 0);
@@ -1061,6 +1063,15 @@ function renderConfirmDeployDialog(view, t, close) {
               .font_bold()
               .text_color(t.blocked)
               .child(`• Masih ada ${pendingCount} task belum selesai${pendingIds.length > 0 ? ` (${pendingIds.join(", ")}${pendingCount > pendingIds.length ? ", ..." : ""})` : ""}`)
+          )
+        )
+        .when(staleWorkerCount > 0, (el) =>
+          el.child(
+            div()
+              .text_size(9.5)
+              .font_semibold()
+              .text_color(t.muted)
+              .child(`• ${staleWorkerCount} slot worker.json sisa (${staleWorkerIds.join(", ")}) akan otomatis direset ke IDLE setelah release.`)
           )
         )
         .when(unreleasedClaimsCount > 0, (el) =>

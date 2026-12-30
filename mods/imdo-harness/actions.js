@@ -70,7 +70,9 @@ export function requestDeployConfirm(mode, snapshot, envOverride = null) {
   const envCfg = resolveDeployEnvs(snapshot);
   const targetEnv = envOverride ?? envCfg.selectedEnv ?? "none";
   const tasks = snapshot?.tasks ?? [];
-  const pendingTasks = tasks.filter((t) => t.status !== "completed");
+  const pendingTasks = tasks.filter((t) => t.status !== "completed" && t.status !== "removed");
+  const realPending = pendingTasks.filter((t) => !(t.synthetic && t.source === "worker"));
+  const staleWorkerTasks = pendingTasks.filter((t) => t.synthetic && t.source === "worker");
   const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
   const deployCmd = targetEnv === "dev" ? envCfg.devCmd : targetEnv === "prod" ? envCfg.prodCmd : null;
   openOverlay({
@@ -78,7 +80,7 @@ export function requestDeployConfirm(mode, snapshot, envOverride = null) {
     kind: "dialog",
     modal: true,
     width: 480,
-    height: 448,
+    height: 468,
     props: {
       role: "dialog",
       kind: "confirm_deploy",
@@ -88,9 +90,11 @@ export function requestDeployConfirm(mode, snapshot, envOverride = null) {
       machine: snapshot?.info?.machine ?? null,
       projectName: snapshot?.info?.projectName ?? "workspace",
       currentVersion: snapshot?.state?.current_version ?? "v0.1.0",
-      totalTasks: tasks.length,
-      pendingCount: pendingTasks.length,
-      pendingIds: pendingTasks.slice(0, 8).map((t) => t.id),
+      totalTasks: tasks.filter((t) => t.status !== "removed").length,
+      pendingCount: realPending.length,
+      pendingIds: realPending.slice(0, 8).map((t) => t.id),
+      staleWorkerCount: staleWorkerTasks.length,
+      staleWorkerIds: staleWorkerTasks.slice(0, 6).map((t) => `${t.id} (${t.staleWorker || t.assignee})`),
       unreleasedClaimsCount: unreleasedClaims.length,
       scanOffline: Boolean(snapshot?.scanOffline),
       scanError: snapshot?.scanError ?? null,
@@ -791,8 +795,8 @@ export async function startAgyLogin(targetMachine = null, { noBrowser = false, l
   }
 }
 
-/** Automatically sends /clear to ALL live idle/done agent tabs on the active machine after a /release finishes. */
-export async function clearAllWorkers(targetMachine = null, reason = "Release selesai") {
+/** Automatically sends /clear to live idle/done tabs AND resets stale workers.json assignments (no active claims/locks) after a /release finishes! */
+export async function clearAllWorkers(targetMachine = null, reason = "Release selesai", snapshot = null) {
   const list = agents().filter(
     (a) => machineOf(a.address) === (targetMachine ?? null) && (a.status === "idle" || a.status === "done")
   );
@@ -805,15 +809,51 @@ export async function clearAllWorkers(targetMachine = null, reason = "Release se
       // skip unreachable/busy tab
     }
   }
-  if (cleared > 0) {
+
+  // Also clear stale worker slots in .imdo/workers.json whose task has NO active claim and NO lock (prevents ghost A01 reappearing post-release!).
+  let resetSlots = 0;
+  if (snapshot && Array.isArray(snapshot.workers)) {
+    const activeClaimTasks = new Set(
+      (snapshot.claims ?? [])
+        .filter((c) => c && String(c.status ?? "active").toLowerCase() !== "released")
+        .map((c) => String(c.task_id ?? "").toUpperCase())
+        .filter(Boolean)
+    );
+    const lockedTasks = new Set(
+      (snapshot.tasks ?? [])
+        .filter((t) => t && t.locked && !t.staleLock)
+        .map((t) => String(t.id ?? "").toUpperCase())
+        .filter(Boolean)
+    );
+    const now = new Date().toISOString();
+    const nextWorkers = snapshot.workers.map((w) => {
+      if (!w) return w;
+      const tid = String(w.current_task ?? "").toUpperCase();
+      const ws = String(w.status ?? "idle").toLowerCase();
+      const hasRealHold = Boolean(tid && (activeClaimTasks.has(tid) || lockedTasks.has(tid)));
+      if ((ws !== "idle" && ws !== "done") || tid) {
+        if (!hasRealHold) {
+          resetSlots += 1;
+          return { ...w, status: "idle", current_task: null, current_title: null, updated_at: now };
+        }
+      }
+      return w;
+    });
+    if (resetSlots > 0) {
+      snapshot.workers = nextWorkers;
+      await writeImdoJson("workers.json", { version: 1, workers: nextWorkers }, snapshot.info);
+    }
+  }
+
+  if (cleared > 0 || resetSlots > 0) {
     notify({
-      title: `${reason} — ${cleared} worker di-reset`,
-      body: "Konteks semua agent tab otomatis dibersihkan (/clear).",
+      title: `${reason} — ${cleared} tab /clear, ${resetSlots} worker reset`,
+      body: "Konteks & status worker otomatis dibersihkan agar tidak muncul task hantu.",
       level: "success",
       timeout: 4500,
     });
   }
-  return cleared;
+  return cleared + resetSlots;
 }
 
 export async function appendEvent(evt, snapshot) {

@@ -265,7 +265,7 @@ export default class ImdoHarness extends View {
       this.lastReleaseKey = curRelKey;
       cx.spawn(async () => {
         await Promise.all([
-          clearAllWorkers(snap.info?.machine ?? null, `Release ${curVer || "baru"} selesai`),
+          clearAllWorkers(snap.info?.machine ?? null, `Release ${curVer || "baru"} selesai`, snap),
           clearReleasedNotes(snap, { reason: `Release ${curVer || "baru"}` }),
         ]);
       });
