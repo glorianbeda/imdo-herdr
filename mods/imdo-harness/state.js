@@ -365,6 +365,7 @@ async function scanTasks(info) {
         const slugTitle = matchId[2].replace(/-/g, " ");
         const title = (rawTitle || slugTitle)
           .replace(/^(?:Task\s+)?[ABC]\d+\s*[-:]\s*/i, "")
+          .replace(/`/g, "")
           .trim();
         let status = rawStatus ? parseTaskStatus(rawStatus) : (trackerStatuses.get(id) ?? "pending");
         if (trackerStatuses.get(id) === "completed") status = "completed";

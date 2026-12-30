@@ -69,7 +69,10 @@ function taskCard(tk, t, snapshot, merged) {
         .justify_between()
         .pt(2)
         .child(div().text_size(9.5).text_color(t.dim).truncate().child(matchWorker ? matchWorker.name : tk.assignee))
-        .when(tk.status !== "completed" && Boolean(matchWorker), (el) =>
+        .when(tk.status === "in_progress", (el) =>
+          el.child(neoBadge("LOCKED", t.working, "#0b0c12", { h: 17, px: 6, size: 8 }))
+        )
+        .when(tk.status === "pending" && Boolean(matchWorker), (el) =>
           el.child(
             neoButton(`kb-run-${tk.id}`, "RUN", t, {
               icon: "play",

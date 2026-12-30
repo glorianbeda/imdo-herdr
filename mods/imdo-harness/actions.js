@@ -757,7 +757,7 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
 export async function triggerDeploy(mode, snapshot, mergedWorkers) {
   const deployer = pickIdleWorker(mergedWorkers, (w) => w.role === "deployer", { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] });
   const cmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
-  const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, tulis CHANGELOG.md dengan bahasa umum non-teknis (fokus apa yang ditambah/diperbaiki/ditingkatkan, DILARANG mencantumkan path/nama file, fungsi, atau ID task), bersihkan docs/improvements/ (JANGAN hapus .imdo/notes.json aktif), sinkronkan versi ke .imdo/state.json.`;
+  const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, tulis CHANGELOG.md dengan bahasa umum non-teknis (fokus apa yang ditambah/diperbaiki/ditingkatkan, DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS yang belum selesai dan JANGAN hapus .imdo/notes.json aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
   await spawnWorkerSession(deployer, prompt, snapshot, {
     scope: "deploy",
     logKind: "deploy",
