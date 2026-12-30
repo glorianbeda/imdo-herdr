@@ -1,6 +1,6 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
-import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
+import { closeOverlay, props, machines, spaces, run, exec, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
 import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg, pickImagesForNote, pasteImageFromClipboard, retryUploadAttachment, openAttachmentLocal } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev, machineAlias } from "./state.js";
@@ -137,9 +137,77 @@ function renderSwitchMachine(t, close) {
     .child(h_flex().justify_end().child(neoButton("dlg-mclose", "CLOSE", t, { h: 28, onClick: close })));
 }
 
+async function fetchRemoteDirs(view, targetMachine, targetPath, cx) {
+  view.remoteBrowseLoading = true;
+  view.remoteBrowseError = "";
+  cx.notify();
+  try {
+    const res = await exec(
+      "bash",
+      [
+        "-c",
+        'P="$1"; [ -n "$P" ] && cd "$P" 2>/dev/null || { [ -d /var/www ] && cd /var/www || cd "$HOME"; }; pwd; ls -1Ap 2>/dev/null | grep "/$" | sed "s|/$||" | grep -v "^\\.\\.?$" | head -n 120 || true',
+        "_",
+        targetPath || "",
+      ],
+      { on: targetMachine, timeout: 10000 }
+    );
+    if (typeof res.code === "number" && res.code !== 0) {
+      throw new Error((res.stderr || res.stdout || `exit ${res.code}`).trim());
+    }
+    const lines = String(res.stdout ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
+    const resolved = lines[0] || targetPath || "/";
+    const dirs = lines.slice(1).filter((d) => d && !d.includes("/"));
+    view.remoteBrowsePath = resolved;
+    view.remoteBrowseDirs = dirs;
+    view.dlgDirInput.set_value(resolved);
+  } catch (e) {
+    view.remoteBrowseError = String(e?.message ?? e).slice(0, 120);
+    view.remoteBrowseDirs = [];
+  } finally {
+    view.remoteBrowseLoading = false;
+    cx.notify();
+  }
+}
+
 function renderSwitchDir(view, t, close) {
   const spList = spaces();
+  const activeSpace = spList.find((s) => s.active) ?? spList[0] ?? null;
+  const activeMachine = activeSpace?.machine ?? null;
+  const isRemote = Boolean(activeMachine);
+  const machLabel = isRemote ? machineAlias(activeMachine) : "LOCAL";
   const curCustom = String(shared(CUSTOM_DIR_KEY) ?? "").trim();
+  const browseOpen = isRemote && Boolean(view.remoteBrowseOpen);
+  const browsePath = view.remoteBrowsePath || "";
+  const browseDirs = Array.isArray(view.remoteBrowseDirs) ? view.remoteBrowseDirs : [];
+  const parentPath = browsePath && browsePath !== "/"
+    ? (browsePath.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/")
+    : "/";
+
+  const applySelectedDir = (val) => {
+    const clean = String(val ?? "").trim().replace(/\/+$/, "");
+    if (!clean) return;
+    const matchSp = spList.find(
+      (s) => (s.machine ?? null) === activeMachine && String(s.folder ?? "").trim().replace(/\/+$/, "") === clean
+    );
+    if (matchSp) {
+      setShared(CUSTOM_DIR_KEY, "");
+      run("space.select", { id: matchSp.id });
+    } else {
+      setShared(CUSTOM_DIR_KEY, clean);
+    }
+    bumpRev();
+    notify({ title: `Directory switched (${machLabel})`, body: clean, level: "success", timeout: 2400 });
+    close();
+  };
+
+  const openRemoteBrowser = (cx, startPath = "") => {
+    view.remoteBrowseOpen = true;
+    const initPath = startPath || view.dlgDirInput.value().trim() || curCustom || activeSpace?.folder || "";
+    cx.spawn(async (cx) => {
+      await fetchRemoteDirs(view, activeMachine, initPath, cx);
+    });
+  };
 
   return v_flex()
     .size_full()
@@ -151,21 +219,35 @@ function renderSwitchDir(view, t, close) {
       h_flex()
         .items_center()
         .justify_between()
+        .gap(8)
         .child(
           h_flex()
             .items_center()
             .gap(7)
             .child(icon("folder", 15, t.blocked))
             .child(div().text_size(14).font_bold().text_color(t.foreground).child("SWITCH DIRECTORY"))
+            .child(neoBadge(machLabel, isRemote ? t.working : t.done, "#0b0c12", { h: 17, px: 5, size: 8.5 }))
         )
         .child(
-          neoButton("dlg-browse-dir", "BROWSE...", t, {
+          neoButton("dlg-browse-dir", isRemote ? (browseOpen ? "CLOSE BROWSER" : `BROWSE ${machLabel}`) : "BROWSE...", t, {
             solid: true,
             bg: t.blocked,
             fg: "#0b0c12",
             h: 26,
-            size: 10,
+            size: 9.5,
+            tooltip: isRemote
+              ? `Jelajahi folder langsung di remote VPS (${machLabel})`
+              : "Pilih folder lokal di komputer ini",
             onClick: (_e, cx) => {
+              if (isRemote) {
+                if (browseOpen) {
+                  view.remoteBrowseOpen = false;
+                  cx.notify();
+                } else {
+                  openRemoteBrowser(cx);
+                }
+                return;
+              }
               cx.spawn(async () => {
                 const picked = await pickFolder({ prompt: "Select project folder" });
                 if (!picked) return;
@@ -208,9 +290,7 @@ function renderSwitchDir(view, t, close) {
             onClick: () => {
               const val = view.dlgDirInput.value().trim();
               if (!val) return;
-              setShared(CUSTOM_DIR_KEY, val);
-              bumpRev();
-              close();
+              applySelectedDir(val);
             },
           })
         )
@@ -219,17 +299,134 @@ function renderSwitchDir(view, t, close) {
             h: 30,
             px: 9,
             size: 9.5,
-            tooltip: "Open this folder as a new Herdr space",
+            tooltip: isRemote
+              ? `Buka folder ini sebagai Space remote baru di ${machLabel}`
+              : "Open this folder as a new Herdr space",
             onClick: () => {
               const val = view.dlgDirInput.value().trim();
               if (!val) return;
               setShared(CUSTOM_DIR_KEY, "");
-              run("space.new", { folder: val, machine: "" });
+              run("space.new", { folder: val, machine: activeMachine ?? "" });
               bumpRev();
               close();
             },
           })
         )
+    )
+    // Interactive Remote Directory Browser (only when browsing a remote VPS!)
+    .when(browseOpen, (el) =>
+      el.child(
+        v_flex()
+          .flex_1()
+          .min_h(0)
+          .p(9)
+          .gap(7)
+          .rounded(10)
+          .bg(t.canvas)
+          .border_2()
+          .border_color(t.working)
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .justify_between()
+              .gap(5)
+              .child(
+                h_flex()
+                  .gap(4)
+                  .items_center()
+                  .min_w_0()
+                  .flex_1()
+                  .child(
+                    neoButton("dlg-rb-up", "..", t, {
+                      h: 22,
+                      px: 7,
+                      size: 9.5,
+                      tooltip: `Naik ke ${parentPath}`,
+                      onClick: (_e, cx) => openRemoteBrowser(cx, parentPath),
+                    })
+                  )
+                  .child(
+                    neoButton("dlg-rb-www", "/var/www", t, {
+                      h: 22,
+                      px: 6,
+                      size: 8.5,
+                      onClick: (_e, cx) => openRemoteBrowser(cx, "/var/www"),
+                    })
+                  )
+                  .child(
+                    neoButton("dlg-rb-home", "~", t, {
+                      h: 22,
+                      px: 6,
+                      size: 8.5,
+                      onClick: (_e, cx) => openRemoteBrowser(cx, ""),
+                    })
+                  )
+                  .child(div().text_size(9.5).font_semibold().text_color(t.working).truncate().flex_1().child(browsePath || "..."))
+              )
+              .child(
+                neoButton("dlg-rb-select", "PILIH", t, {
+                  solid: true,
+                  bg: t.done,
+                  fg: "#0b0c12",
+                  h: 22,
+                  px: 9,
+                  size: 8.5,
+                  onClick: () => {
+                    if (!browsePath) return;
+                    applySelectedDir(browsePath);
+                  },
+                })
+              )
+          )
+          .when(Boolean(view.remoteBrowseLoading), (r) =>
+            r.child(div().text_size(10.5).text_color(t.muted).p(6).child(`Membaca direktori di ${machLabel}...`))
+          )
+          .when(Boolean(view.remoteBrowseError), (r) =>
+            r.child(div().text_size(10).text_color(t.unknown).p(6).child(`Gagal membaca remote: ${view.remoteBrowseError}`))
+          )
+          .when(!view.remoteBrowseLoading && !view.remoteBrowseError, (r) =>
+            r.child(
+              v_flex()
+                .id("dlg-rb-list")
+                .flex_1()
+                .min_h(0)
+                .gap(4)
+                .overflow_y_scrollbar()
+                .when(browseDirs.length === 0, (e2) =>
+                  e2.child(div().text_size(10.5).text_color(t.dim).p(6).child("Tidak ada sub-folder di sini."))
+                )
+                .children(
+                  browseDirs.map((dname) => {
+                    const nextPath = browsePath === "/" ? `/${dname}` : `${browsePath.replace(/\/+$/, "")}/${dname}`;
+                    return h_flex()
+                      .id(`dlg-rb-item-${dname}`)
+                      .px(9)
+                      .py(6)
+                      .rounded(7)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .items_center()
+                      .justify_between()
+                      .gap(6)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover).border_color(t.working))
+                      .on_click((_e, cx) => openRemoteBrowser(cx, nextPath))
+                      .child(
+                        h_flex()
+                          .items_center()
+                          .gap(6)
+                          .min_w_0()
+                          .child(icon("folder", 12, t.blocked))
+                          .child(div().text_size(11).font_semibold().text_color(t.foreground).truncate().child(dname))
+                      )
+                      .child(div().text_size(9).text_color(t.dim).child("OPEN ->"));
+                  })
+                )
+            )
+          )
+      )
     )
     .when(Boolean(curCustom), (el) =>
       el.child(
@@ -258,42 +455,45 @@ function renderSwitchDir(view, t, close) {
           )
       )
     )
-    .child(div().text_size(10).font_bold().text_color(t.muted).child("EXISTING SPACES"))
-    .child(
-      v_flex()
-        .id("dlg-dir-spaces")
-        .flex_1()
-        .min_h(0)
-        .gap(6)
-        .overflow_y_scrollbar()
-        .children(
-          spList.map((sp) =>
-            h_flex()
-              .id(`dlg-sp-${sp.id}`)
-              .px(10)
-              .py(7)
-              .rounded(9)
-              .bg(sp.active && !curCustom ? (t.selected ?? "#272347") : t.canvas)
-              .border_1()
-              .border_color(sp.active && !curCustom ? t.accent : t.border)
-              .items_center()
-              .justify_between()
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .on_click(() => {
-                setShared(CUSTOM_DIR_KEY, "");
-                run("space.select", { id: sp.id });
-                bumpRev();
-                close();
-              })
-              .child(
-                v_flex()
-                  .min_w_0()
-                  .child(div().text_size(11.5).font_bold().text_color(t.foreground).truncate().child(sp.name))
-                  .child(div().text_size(9.5).text_color(t.dim).truncate().child(sp.folder || (sp.machine ? `remote: ${machineAlias(sp.machine)}` : "~")))
+    .when(!browseOpen, (el) =>
+      el
+        .child(div().text_size(10).font_bold().text_color(t.muted).child("EXISTING SPACES"))
+        .child(
+          v_flex()
+            .id("dlg-dir-spaces")
+            .flex_1()
+            .min_h(0)
+            .gap(6)
+            .overflow_y_scrollbar()
+            .children(
+              spList.map((sp) =>
+                h_flex()
+                  .id(`dlg-sp-${sp.id}`)
+                  .px(10)
+                  .py(7)
+                  .rounded(9)
+                  .bg(sp.active && !curCustom ? (t.selected ?? "#272347") : t.canvas)
+                  .border_1()
+                  .border_color(sp.active && !curCustom ? t.accent : t.border)
+                  .items_center()
+                  .justify_between()
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click(() => {
+                    setShared(CUSTOM_DIR_KEY, "");
+                    run("space.select", { id: sp.id });
+                    bumpRev();
+                    close();
+                  })
+                  .child(
+                    v_flex()
+                      .min_w_0()
+                      .child(div().text_size(11.5).font_bold().text_color(t.foreground).truncate().child(sp.name))
+                      .child(div().text_size(9.5).text_color(t.dim).truncate().child(sp.folder || (sp.machine ? `remote: ${machineAlias(sp.machine)}` : "~")))
+                  )
+                  .child(neoBadge(sp.machine ? machineAlias(sp.machine) : "LOCAL", sp.machine ? t.working : t.done, "#0b0c12", { h: 16, px: 5, size: 8 }))
               )
-              .child(neoBadge(sp.machine ? machineAlias(sp.machine) : "LOCAL", sp.machine ? t.working : t.done, "#0b0c12", { h: 16, px: 5, size: 8 }))
-          )
+            )
         )
     )
     .child(h_flex().justify_end().child(neoButton("dlg-dclose", "CLOSE", t, { h: 28, onClick: close })));

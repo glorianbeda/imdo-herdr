@@ -82,7 +82,14 @@ export default class ImdoHarness extends View {
         value: kind === "edit_worker" ? (targetW?.label ?? "") : "",
       });
       this.dlgTrack = kind === "edit_worker" ? (targetW?.track ?? "A") : "A";
-      this.dlgDirInput = InputState.new({ placeholder: "/home/gbeda/Development/my-project" });
+      this.dlgDirInput = InputState.new({
+        placeholder: resolveProjectDir().remote ? "/var/www/my-project" : "/home/gbeda/Development/my-project",
+      });
+      this.remoteBrowseOpen = false;
+      this.remoteBrowsePath = "";
+      this.remoteBrowseDirs = [];
+      this.remoteBrowseLoading = false;
+      this.remoteBrowseError = "";
       this.dlgModelScope = props()?.scope ?? "default";
       const depCfg = props()?.deployCfg ?? null;
       this.dlgDeployTopology = depCfg?.topology ?? "auto";

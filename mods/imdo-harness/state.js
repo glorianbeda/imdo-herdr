@@ -237,11 +237,24 @@ export function resolveProjectDir() {
 
   if (customDir) {
     const parts = customDir.split("/").filter(Boolean);
+    const projectName = parts[parts.length - 1] || customDir;
+    if (activeSpace?.machine) {
+      const slug = `${activeSpace.machine}-${projectName}`.replace(/[^a-zA-Z0-9._-]/g, "_");
+      return {
+        dir: `${appHome()}/data/imdo/${slug}`,
+        remote: true,
+        machine: activeSpace.machine,
+        projectName,
+        spaceId: activeSpace.id,
+        remoteFolder: customDir,
+        isCustom: true,
+      };
+    }
     return {
       dir: customDir,
       remote: false,
-      machine: activeSpace?.machine ?? null,
-      projectName: parts[parts.length - 1] || customDir,
+      machine: null,
+      projectName,
       spaceId: activeSpace?.id ?? null,
       isCustom: true,
     };

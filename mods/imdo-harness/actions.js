@@ -1,4 +1,4 @@
-import { run, hc, exec, notify, shared, setShared, agents, spaces, openOverlay, pickFiles } from "herdr";
+import { run, hc, exec, notify, shared, setShared, agents, panes, spaces, openOverlay, pickFiles } from "herdr";
 import { writeImdoJson, bumpRev, setPendingOption, clearPendingOptionsFor, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
 import { resolveModelForTrack, shortModelLabel, getQuota, refreshQuota, refreshModels } from "./quota.js";
 import { formatResetCountdown } from "./ui.js";
@@ -533,15 +533,34 @@ function machineOf(addr) {
   return i > 0 ? addr.slice(0, i) : null;
 }
 
-/** Finds an existing IDLE live agent tab on the active machine to reuse instead of spawning a new tab. */
-function findReusableAgent(worker, targetMachine, trackHint = null) {
+function normFolder(p) {
+  return String(p ?? "").trim().replace(/\/+$/, "");
+}
+
+function agentCwd(agent) {
+  if (!agent) return "";
+  if (agent.cwd) return normFolder(agent.cwd);
+  const pn = panes().find((p) => p.pane === agent.pane || p.terminal === agent.address);
+  return normFolder(pn?.cwd);
+}
+
+/** Finds an existing IDLE live agent tab on the active machine AND matching project folder so dev tasks NEVER reuse a prod tab! */
+function findReusableAgent(worker, targetMachine, trackHint = null, expectedFolder = null) {
   const list = agents();
   const wName = String(worker?.name ?? "").toLowerCase();
   const tHint = String(trackHint || worker?.track || "").toLowerCase();
+  const wantDir = normFolder(expectedFolder);
 
-  const onMachine = list.filter(
-    (a) => machineOf(a.address) === (targetMachine ?? null) && (a.status === "idle" || a.status === "done")
-  );
+  const onMachine = list.filter((a) => {
+    if (machineOf(a.address) !== (targetMachine ?? null)) return false;
+    if (a.status !== "idle" && a.status !== "done") return false;
+    if (wantDir) {
+      const cwd = agentCwd(a);
+      // Strict project-folder boundary: refuse reusing a tab from a DIFFERENT repo/env (e.g. mainpoker-prod vs mainpoker-dev)!
+      if (!cwd || cwd !== wantDir) return false;
+    }
+    return true;
+  });
   // 1. Exact worker terminal match
   if (worker?.terminal) {
     const exact = onMachine.find((a) => a.address === worker.terminal);
@@ -802,8 +821,13 @@ export async function appendEvent(evt, snapshot) {
 export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}) {
   const activeSpace = spaces().find((s) => s.active) ?? null;
   const targetMachine = snapshot?.info?.machine ?? activeSpace?.machine ?? null;
-  const folder = snapshot?.info?.remote ? undefined : snapshot?.info?.dir;
-  const remoteCwd = snapshot?.info?.remote ? (snapshot?.info?.remoteFolder || undefined) : snapshot?.info?.dir;
+  // ALWAYS pass the exact target folder (including remoteFolder on VPS!) so tab.new NEVER falls back to another open space/prod!
+  const targetFolder = normFolder(snapshot?.info?.remote ? snapshot?.info?.remoteFolder : snapshot?.info?.dir) || undefined;
+  const remoteCwd = targetFolder;
+  const matchingSpace = targetFolder
+    ? spaces().find((s) => (s.machine ?? null) === targetMachine && normFolder(s.folder) === targetFolder)
+    : null;
+  const targetSpaceId = matchingSpace?.id ?? (targetMachine === (activeSpace?.machine ?? null) ? activeSpace?.id : undefined);
   const tabName = `${worker.name} · ${worker.track || worker.role}`;
   const baseArgv = Array.isArray(worker.command) && worker.command.length > 0 ? [...worker.command] : ["agy"];
   const chosenModel = opts.model || resolveModelForTrack(opts.scope || worker.track);
@@ -866,9 +890,9 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
     return;
   }
 
-  // MODE 2 (DEFAULT): REUSE EXISTING IDLE WORKER TAB — prevents RAM bloat & tab clutter!
+  // MODE 2 (DEFAULT): REUSE EXISTING IDLE WORKER TAB — strictly within the SAME machine & SAME project folder!
   if (mode === "reuse" && prompt) {
-    const reusable = findReusableAgent(worker, targetMachine, opts.scope || worker.track);
+    const reusable = findReusableAgent(worker, targetMachine, opts.scope || worker.track, targetFolder);
     if (reusable) {
       try {
         await hc(["send", reusable.address, prompt]);
@@ -899,7 +923,8 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
 
   run("tab.new", {
     name: tabName,
-    folder,
+    ...(targetSpaceId ? { space: targetSpaceId } : {}),
+    ...(targetFolder ? { folder: targetFolder } : {}),
     argv,
     ...(isAgy || !prompt ? {} : { task: prompt }),
     focus: true,
@@ -1085,14 +1110,21 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
   ];
   await writeImdoJson("state.json", { ...snapshot.state, events }, snapshot.info);
 
+  const origWorker = worker;
   if (worker.terminal) {
-    try {
-      await hc(["send", worker.terminal, prompt]);
-      focusWorkerTerminal(worker);
-      notify({ title: `Sent ${task.id} to ${worker.name}`, body: task.title, level: "success", timeout: 2500 });
-      return true;
-    } catch {
-      // fall through to spawn new session
+    const wantDir = normFolder(snapshot?.info?.remote ? snapshot?.info?.remoteFolder : snapshot?.info?.dir);
+    const liveA = agents().find((a) => a.address === worker.terminal);
+    const liveDir = agentCwd(liveA);
+    const sameFolder = !wantDir || (liveDir && liveDir === wantDir);
+    if (sameFolder) {
+      try {
+        await hc(["send", origWorker.terminal, prompt]);
+        focusWorkerTerminal(origWorker);
+        notify({ title: `Sent ${task.id} to ${origWorker.name}`, body: task.title, level: "success", timeout: 2500 });
+        return true;
+      } catch {
+        // fall through to spawn new session
+      }
     }
   }
   await spawnWorkerSession(worker, prompt, snapshot, {
