@@ -7,6 +7,52 @@ export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
 export const RETRY_QUEUE_KEY = "imdo.retryQueue";
 export const NOTE_DRAFT_KEY = "imdo.noteDraft";
 export const ACCOUNT_CMD_KEY = "imdo.accountCmd";
+export const DEPLOY_CFG_KEY = "imdo.deployCfg";
+
+function deployCfgKeyFor(snapshot) {
+  return `${snapshot?.info?.machine ?? "local"}|${snapshot?.info?.projectName ?? "global"}`;
+}
+
+/** Resolves effective deployment environments for the active project (auto-detected + user override). */
+export function resolveDeployEnvs(snapshot) {
+  const key = deployCfgKeyFor(snapshot);
+  const all = shared(DEPLOY_CFG_KEY);
+  const override = all && typeof all === "object" ? all[key] : null;
+  const det = snapshot?.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" };
+  const topology = override?.topology ?? "auto"; // "auto" | "dev_only" | "prod_only" | "both"
+
+  let hasDev = det.hasDev;
+  let hasProd = det.hasProd;
+  if (topology === "dev_only") { hasDev = true; hasProd = false; }
+  else if (topology === "prod_only") { hasDev = false; hasProd = true; }
+  else if (topology === "both") { hasDev = true; hasProd = true; }
+
+  const devCmd = override?.devCmd?.trim() || det.devHint || "/deploy";
+  const prodCmd = override?.prodCmd?.trim() || det.prodHint || "/deploy-prod";
+  const available = [];
+  if (hasDev) available.push("dev");
+  if (hasProd) available.push("prod");
+  available.push("none");
+
+  const savedEnv = override?.selectedEnv;
+  const selectedEnv = savedEnv && available.includes(savedEnv)
+    ? savedEnv
+    : hasDev
+      ? "dev"
+      : hasProd
+        ? "prod"
+        : "none";
+
+  return { topology, hasDev, hasProd, devCmd, prodCmd, available, selectedEnv };
+}
+
+export function updateDeployCfg(snapshot, patch) {
+  const key = deployCfgKeyFor(snapshot);
+  const all = shared(DEPLOY_CFG_KEY);
+  const curMap = all && typeof all === "object" && !Array.isArray(all) ? { ...all } : {};
+  curMap[key] = { ...(curMap[key] ?? {}), ...patch };
+  setShared(DEPLOY_CFG_KEY, curMap);
+}
 
 /** Sends an account action to the persistent Dashboard view so closing the dialog never cancels async tasks! */
 export function queueAccountCmd(spec) {
@@ -928,16 +974,33 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
   });
 }
 
-export async function triggerDeploy(mode, snapshot, mergedWorkers) {
+export async function triggerDeploy(mode, snapshot, mergedWorkers, envOverride = null) {
   const deployer = pickIdleWorker(mergedWorkers, (w) => w.role === "deployer", { name: "Sora", role: "deployer", track: "deploy", label: "Release Deployer", command: ["agy"] });
-  const cmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
-  const prompt = `${cmd} — Worker: ${deployer.name} (Deployer). Lakukan pre-flight check, tulis CHANGELOG.md dengan bahasa umum non-teknis (fokus apa yang ditambah/diperbaiki/ditingkatkan, DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS yang belum selesai dan JANGAN hapus .imdo/notes.json aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
+  const envCfg = resolveDeployEnvs(snapshot);
+  const targetEnv = envOverride ?? envCfg.selectedEnv ?? "none";
+  const releaseCmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
+  const deployStep =
+    targetEnv === "dev"
+      ? `Setelah rilis siap, jalankan deploy ke DEV menggunakan ${envCfg.devCmd}.`
+      : targetEnv === "prod"
+        ? `Setelah rilis siap & terverifikasi, jalankan deploy ke PROD menggunakan ${envCfg.prodCmd}.`
+        : "Tidak perlu deploy ke server (hanya rilis/changelog/versi).";
+  const versionPolicy =
+    targetEnv === "dev" && mode === "prepare"
+      ? "Karena target DEV tanpa bump, JANGAN naikkan tag versi PROD resmi."
+      : targetEnv === "dev" && (mode === "minor" || mode === "major")
+        ? "Karena target DEV dengan bump, gunakan prerelease/suffix `-dev` (contoh `v2.4-dev`) atau koordinasikan agar tidak bentrok dengan tag rilis PROD."
+        : "Gunakan tag versi resmi (`vX.Y` / `vX.Y.Z`) untuk rilis PROD.";
+
+  const label = targetEnv === "none" ? mode.toUpperCase() : `${targetEnv.toUpperCase()}·${mode.toUpperCase()}`;
+  const prompt = `${releaseCmd} [TARGET: ${targetEnv.toUpperCase()}] — Worker: ${deployer.name} (Deployer). ${versionPolicy} ${deployStep} Lakukan pre-flight check, tulis CHANGELOG.md dengan bahasa umum non-teknis (DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS & .imdo/notes.json aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
+
   await spawnWorkerSession(deployer, prompt, snapshot, {
     scope: "deploy",
     logKind: "deploy",
     node: "deployer",
-    taskId: mode.toUpperCase(),
-    summary: `Deployer ran ${cmd}`,
+    taskId: label,
+    summary: `Deployer ran ${releaseCmd} (${targetEnv.toUpperCase()})`,
   });
 }
 

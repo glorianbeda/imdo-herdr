@@ -374,6 +374,17 @@ async function scanTasks(info) {
     if [ -d "$DIR/.git" ]; then
       GITV=$(git -C "$DIR" describe --tags --abbrev=0 2>/dev/null || true)
     fi
+    HAS_DEV=0; DEV_HINT=""
+    HAS_PROD=0; PROD_HINT=""
+    if [ -d "$DIR/.agent/skills/deploy-dev" ]; then HAS_DEV=1; DEV_HINT="/deploy-dev"
+    elif [ -d "$DIR/.agent/skills/deploy" ]; then HAS_DEV=1; DEV_HINT="/deploy"
+    elif [ -f "$DIR/deploy-dev.sh" ]; then HAS_DEV=1; DEV_HINT="./deploy-dev.sh"
+    elif [ -f "$DIR/deploy.sh" ]; then HAS_DEV=1; DEV_HINT="./deploy.sh"
+    fi
+    if [ -d "$DIR/.agent/skills/deploy-prod" ]; then HAS_PROD=1; PROD_HINT="/deploy-prod"
+    elif [ -f "$DIR/deploy-prod.sh" ]; then HAS_PROD=1; PROD_HINT="./deploy-prod.sh"
+    fi
+    echo "DEPLOY::$HAS_DEV||$DEV_HINT||$HAS_PROD||$PROD_HINT"
     IMP=""
     if [ -d "$DIR/docs/improvements" ]; then
       IMP=$(ls -1d "$DIR/docs/improvements"/*_improvements 2>/dev/null | sort | tail -n 1 || true)
@@ -411,6 +422,7 @@ async function scanTasks(info) {
     const lines = (res.stdout ?? "").split("\n").filter(Boolean);
     let gitVersion = null;
     let activeFolder = null;
+    let deployEnvs = { hasDev: false, devHint: "", hasProd: false, prodHint: "" };
     const locks = new Set();
     const trackers = [];
     const trackerStatuses = new Map();
@@ -418,6 +430,10 @@ async function scanTasks(info) {
 
     for (const ln of lines) {
       if (ln.startsWith("GITV::")) gitVersion = ln.slice(6).trim() || null;
+      else if (ln.startsWith("DEPLOY::")) {
+        const [hd, dh, hp, ph] = ln.slice(8).split("||");
+        deployEnvs = { hasDev: hd === "1", devHint: dh || "", hasProd: hp === "1", prodHint: ph || "" };
+      }
       else if (ln.startsWith("IMP::")) activeFolder = ln.slice(5).trim() || null;
       else if (ln.startsWith("LOCK::")) locks.add(ln.slice(6).trim().toUpperCase());
       else if (ln.startsWith("TRACKER::")) trackers.push(ln.slice(9).trim());
@@ -458,9 +474,9 @@ async function scanTasks(info) {
       const nb = parseInt(b.id.slice(1), 10) || 0;
       return na - nb;
     });
-    return { tasks, activeFolder, trackers, gitVersion };
+    return { tasks, activeFolder, trackers, gitVersion, deployEnvs };
   } catch {
-    return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+    return { tasks: [], activeFolder: null, trackers: [], gitVersion: null, deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" } };
   }
 }
 
@@ -561,6 +577,7 @@ export async function loadSnapshot() {
     tasks: scanned.tasks,
     activeFolder: scanned.activeFolder,
     trackers: scanned.trackers,
+    deployEnvs: scanned.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
     loadedAt: Date.now(),
   };
 }

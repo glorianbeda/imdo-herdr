@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, updateDeployCfg } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
@@ -589,12 +589,137 @@ function renderAccountDialog(t, close) {
     );
 }
 
+function renderDeployCfgDialog(view, t, close) {
+  const p = props();
+  const det = p?.detected ?? view.snapshot?.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" };
+  const targetSnap = p?.info ? { info: p.info, deployEnvs: det } : view.snapshot;
+  const projectLabel = targetSnap?.info?.projectName || "project";
+  const topologies = [
+    { id: "auto", label: "AUTO", col: t.accent },
+    { id: "dev_only", label: "DEV ONLY", col: t.working },
+    { id: "prod_only", label: "PROD ONLY", col: t.unknown },
+    { id: "both", label: "DEV + PROD", col: t.done },
+  ];
+  const detSummary = [
+    det.hasDev ? `DEV (${det.devHint || "found"})` : null,
+    det.hasProd ? `PROD (${det.prodHint || "found"})` : null,
+  ].filter(Boolean).join(" + ") || "Belum ada script/skill deploy terdeteksi";
+
+  return v_flex()
+    .size_full()
+    .min_h(0)
+    .bg(t.surface)
+    .p(16)
+    .gap(11)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(icon("rocket", 15, t.done))
+            .child(div().text_size(14).font_bold().text_color(t.foreground).child("DEPLOY ENVIRONMENT"))
+        )
+        .child(neoBadge(projectLabel, t.accent, "#0b0c12", { h: 19, px: 7, size: 9 }))
+    )
+    .child(
+      v_flex()
+        .p(9)
+        .gap(3)
+        .rounded(9)
+        .bg(t.canvas)
+        .border_1()
+        .border_color(t.border)
+        .child(div().text_size(9).font_bold().text_color(t.dim).child("AUTO-DETECT PROJECT"))
+        .child(div().text_size(10.5).text_color(t.foreground).truncate().child(detSummary))
+    )
+    .child(
+      v_flex()
+        .gap(5)
+        .child(div().text_size(10).font_bold().text_color(t.muted).child("TOPOLOGI SERVER / VPS"))
+        .child(
+          h_flex()
+            .gap(5)
+            .children(
+              topologies.map((tp) => {
+                const active = view.dlgDeployTopology === tp.id;
+                return div()
+                  .id(`dlg-dtop-${tp.id}`)
+                  .flex_1()
+                  .h(28)
+                  .rounded(8)
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .bg(active ? tp.col : t.raised)
+                  .border_2()
+                  .border_color(active ? "#05060a" : t.border)
+                  .text_size(9)
+                  .font_bold()
+                  .text_color(active ? "#0b0c12" : t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => {
+                    view.dlgDeployTopology = tp.id;
+                    cx.notify();
+                  })
+                  .child(tp.label);
+              })
+            )
+        )
+    )
+    .child(
+      v_flex()
+        .gap(4)
+        .child(div().text_size(10).font_bold().text_color(t.working).child("DEV DEPLOY COMMAND"))
+        .child(div().rounded(9).bg(t.canvas).border_2().border_color(t.input).px(9).py(6).text_size(11.5).text_color(t.foreground).child(Input.new(view.dlgDevCmd)))
+    )
+    .child(
+      v_flex()
+        .gap(4)
+        .child(div().text_size(10).font_bold().text_color(t.unknown).child("PROD DEPLOY COMMAND"))
+        .child(div().rounded(9).bg(t.canvas).border_2().border_color(t.input).px(9).py(6).text_size(11.5).text_color(t.foreground).child(Input.new(view.dlgProdCmd)))
+    )
+    .child(
+      div()
+        .text_size(9.5)
+        .text_color(t.dim)
+        .child("Tip: DEV + NO BUMP aman tanpa mengubah tag PROD. DEV + MINOR/MAJOR memakai suffix `-dev` agar tidak bentrok dengan versi PROD.")
+    )
+    .child(
+      h_flex()
+        .justify_end()
+        .gap(8)
+        .pt(2)
+        .child(neoButton("dlg-dcfg-cancel", "BATAL", t, { h: 30, onClick: close }))
+        .child(
+          neoButton("dlg-dcfg-save", "SIMPAN", t, {
+            solid: true,
+            bg: t.solid,
+            fg: t.solid_foreground,
+            h: 30,
+            px: 14,
+            onClick: () => {
+              const topology = view.dlgDeployTopology || "auto";
+              const devCmd = view.dlgDevCmd.value().trim();
+              const prodCmd = view.dlgProdCmd.value().trim();
+              updateDeployCfg(targetSnap, { topology, devCmd, prodCmd });
+              notify({ title: "Deploy config disimpan", body: `${projectLabel} · ${topology.toUpperCase()}`, level: "success", timeout: 2200 });
+              close();
+            },
+          })
+        )
+    );
+}
+
 export function renderDialog(view, t) {
   const p = props();
   const kind = p?.kind ?? "add_note";
   const close = () => p?.overlay && closeOverlay(p.overlay);
 
   if (kind === "account") return renderAccountDialog(t, close);
+  if (kind === "deploy_cfg") return renderDeployCfgDialog(view, t, close);
   if (kind === "switch_machine") return renderSwitchMachine(t, close);
   if (kind === "switch_dir") return renderSwitchDir(view, t, close);
   if (kind === "pick_model") return renderPickModel(view, t, close);

@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, resolveDeployEnvs, updateDeployCfg, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -660,59 +660,143 @@ export function renderDashboard(view, t) {
               })
             )
         )
-        // 5) DEPLOYER / RELEASE CONTROL
+        // 5) DEPLOYER / RELEASE CONTROL (2-axis: Environment × Bump)
         .child(
-          neoCard(t, { pad: 11, gap: 8, borderColor: allTasksDone ? t.done : t.border })
-            .child(
-              h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                  h_flex()
-                    .items_center()
-                    .gap(6)
-                    .child(icon("rocket", 13, t.done))
-                    .child(div().text_size(11).font_bold().text_color(t.foreground).child("DEPLOYER"))
-                )
-                .child(neoBadge(curVersion, t.done, "#0b0c12", { h: 18, px: 6, size: 9.5 }))
-            )
-            .child(
-              div()
-                .text_size(10)
-                .text_color(allTasksDone ? t.done : t.muted)
-                .child(allTasksDone ? "All tasks completed — ready to ship!" : "Sora · Deployer waits for Track C completion before publishing.")
-            )
-            .child(
-              h_flex()
-                .gap(5)
-                .child(
-                  neoButton("dep-prep", "/release", t, {
-                    h: 27,
-                    size: 9.5,
-                    onClick: () => triggerDeploy("prepare", snapshot, merged),
-                  }).flex_1()
-                )
-                .child(
-                  neoButton("dep-minor", "MINOR +1", t, {
-                    solid: true,
-                    bg: t.done,
-                    fg: "#0b0c12",
-                    h: 27,
-                    size: 9.5,
-                    onClick: () => triggerDeploy("minor", snapshot, merged),
-                  }).flex_1()
-                )
-                .child(
-                  neoButton("dep-major", "MAJOR", t, {
-                    solid: true,
-                    bg: t.unknown,
-                    fg: "#0b0c12",
-                    h: 27,
-                    size: 9.5,
-                    onClick: () => triggerDeploy("major", snapshot, merged),
-                  })
-                )
-            )
+          (() => {
+            const envCfg = resolveDeployEnvs(snapshot);
+            const selEnv = envCfg.selectedEnv;
+            const envLabels = { dev: "DEV", prod: "PROD", none: "NO DEPLOY" };
+            const envColors = { dev: t.working, prod: t.unknown, none: t.muted };
+            const envBorder = selEnv === "prod" ? t.unknown : allTasksDone ? t.done : t.border;
+            const targetHint =
+              selEnv === "dev"
+                ? `DEV (${envCfg.devCmd}) · aman / -dev suffix`
+                : selEnv === "prod"
+                  ? `PROD (${envCfg.prodCmd}) · tag resmi vX.Y`
+                  : "NO DEPLOY · hanya changelog & versi";
+            const bumpHint =
+              selEnv === "dev"
+                ? " (DEV: prerelease -dev)"
+                : selEnv === "prod"
+                  ? " (PROD: resmi)"
+                  : "";
+            return neoCard(t, { pad: 11, gap: 8, borderColor: envBorder })
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .child(icon("rocket", 13, selEnv === "prod" ? t.unknown : t.done))
+                      .child(div().text_size(11).font_bold().text_color(t.foreground).child("DEPLOYER"))
+                  )
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(4)
+                      .child(neoBadge(curVersion, t.done, "#0b0c12", { h: 18, px: 6, size: 9 }))
+                      .child(
+                        neoButton("dep-cfg", "CFG", t, {
+                          h: 18,
+                          px: 5,
+                          size: 8,
+                          tooltip: "Atur environment VPS project ini (Auto / Dev Only / Prod Only / Both) & command deploy",
+                          onClick: () =>
+                            openOverlay({
+                              mod: "imdo-harness",
+                              kind: "dialog",
+                              width: 440,
+                              height: 390,
+                              props: {
+                                role: "dialog",
+                                kind: "deploy_cfg",
+                                deployCfg: envCfg,
+                                detected: snapshot?.deployEnvs ?? null,
+                                info: snapshot?.info ?? null,
+                              },
+                            }),
+                        })
+                      )
+                  )
+              )
+              .child(
+                div()
+                  .text_size(9.5)
+                  .text_color(selEnv === "prod" ? t.unknown : allTasksDone ? t.done : t.muted)
+                  .truncate()
+                  .child(targetHint)
+              )
+              // Row 1: Target Environment (auto-adapts to dev_only / prod_only / both)
+              .child(
+                h_flex()
+                  .gap(4)
+                  .children(
+                    envCfg.available.map((env) => {
+                      const active = selEnv === env;
+                      const col = envColors[env];
+                      return div()
+                        .id(`dep-env-${env}`)
+                        .flex_1()
+                        .h(24)
+                        .rounded(7)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(active ? col : t.canvas)
+                        .border_2()
+                        .border_color(active ? "#05060a" : t.border)
+                        .text_size(8.5)
+                        .font_bold()
+                        .text_color(active ? "#0b0c12" : t.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(active ? col : t.hover))
+                        .on_click(() => updateDeployCfg(snapshot, { selectedEnv: env }))
+                        .child(envLabels[env]);
+                    })
+                  )
+              )
+              // Row 2: Release Bump (orthogonal to target environment!)
+              .child(
+                h_flex()
+                  .gap(5)
+                  .child(
+                    neoButton("dep-prep", selEnv === "dev" ? "NO BUMP" : "/release", t, {
+                      solid: selEnv === "dev",
+                      bg: selEnv === "dev" ? t.done : t.raised,
+                      fg: selEnv === "dev" ? "#0b0c12" : t.foreground,
+                      h: 27,
+                      size: 9,
+                      tooltip: `Prepare release tanpa bump versi${selEnv === "dev" ? " — paling aman untuk DEV" : ""}`,
+                      onClick: () => triggerDeploy("prepare", snapshot, merged, selEnv),
+                    }).flex_1()
+                  )
+                  .child(
+                    neoButton("dep-minor", selEnv === "dev" ? "MIN -dev" : "MINOR +1", t, {
+                      solid: selEnv !== "dev",
+                      bg: selEnv === "dev" ? t.raised : t.done,
+                      fg: selEnv === "dev" ? t.foreground : "#0b0c12",
+                      h: 27,
+                      size: 9,
+                      tooltip: `Bump Minor${bumpHint}`,
+                      onClick: () => triggerDeploy("minor", snapshot, merged, selEnv),
+                    }).flex_1()
+                  )
+                  .child(
+                    neoButton("dep-major", selEnv === "dev" ? "MAJ -dev" : "MAJOR", t, {
+                      solid: selEnv === "prod",
+                      bg: selEnv === "prod" ? t.unknown : t.raised,
+                      fg: selEnv === "prod" ? "#0b0c12" : t.unknown,
+                      h: 27,
+                      size: 9,
+                      tooltip: `Bump Major${bumpHint}`,
+                      onClick: () => triggerDeploy("major", snapshot, merged, selEnv),
+                    }).flex_1()
+                  )
+              );
+          })()
         )
     );
 }

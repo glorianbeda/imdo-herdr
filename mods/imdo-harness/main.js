@@ -35,6 +35,7 @@ export default class ImdoHarness extends View {
       tasks: [],
       trackers: [],
       activeFolder: null,
+      deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
     };
     this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, []);
 
@@ -65,6 +66,16 @@ export default class ImdoHarness extends View {
       this.dlgTrack = kind === "edit_worker" ? (targetW?.track ?? "A") : "A";
       this.dlgDirInput = InputState.new({ placeholder: "/home/gbeda/Development/my-project" });
       this.dlgModelScope = props()?.scope ?? "default";
+      const depCfg = props()?.deployCfg ?? null;
+      this.dlgDeployTopology = depCfg?.topology ?? "auto";
+      this.dlgDevCmd = InputState.new({
+        placeholder: "/deploy atau ./deploy-dev.sh",
+        value: depCfg?.devCmd ?? "",
+      });
+      this.dlgProdCmd = InputState.new({
+        placeholder: "/deploy-prod atau ./deploy-prod.sh",
+        value: depCfg?.prodCmd ?? "",
+      });
 
       if (kind === "add_note" || isEditNote) {
         if (!isEditNote) {
