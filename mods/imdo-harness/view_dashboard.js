@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, resetAgentSession, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -330,17 +330,22 @@ export function renderDashboard(view, t) {
                       .gap(4)
                       .items_center()
                       .flex_none()
-                      .when(Boolean(w.terminal), (el) =>
+                      .when(!w.unmanaged, (el) =>
                         el.child(
-                          neoButton(`dash-clr-${w.id}`, "", t, {
-                            icon: "refresh",
-                            iconSize: 10,
+                          neoButton(`dash-edit-${w.id}`, "EDIT", t, {
                             h: 18,
                             px: 5,
-                            tooltip: `Sesi baru (/clear) untuk ${w.name} di tab ${w.terminal}`,
+                            size: 7.5,
+                            tooltip: `Ubah nama, role, atau track ${w.name}`,
                             onClick: (_e, cx) => {
                               cx.stop_propagation();
-                              resetAgentSession(w.terminal, w.name);
+                              openOverlay({
+                                mod: "imdo-harness",
+                                kind: "dialog",
+                                width: 410,
+                                height: 340,
+                                props: { role: "dialog", kind: "edit_worker", worker: w },
+                              });
                             },
                           })
                         )
@@ -561,7 +566,7 @@ export function renderDashboard(view, t) {
                     h: 22,
                     px: 7,
                     size: 9.5,
-                    onClick: () => openOverlay({ mod: "imdo-harness", kind: "dialog", width: 0.84, height: 0.78, props: { role: "dialog", kind: "add_note" } }),
+                    onClick: () => openOverlay({ mod: "imdo-harness", kind: "dialog", modal: true, width: 0.84, height: 0.78, props: { role: "dialog", kind: "add_note" } }),
                   })
                 )
             )

@@ -1,7 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { addRawNote, getRetryQueue } from "./actions.js";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers } from "./actions.js";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -38,28 +38,46 @@ export default class ImdoHarness extends View {
     this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, []);
 
     if (this.role === "dialog") {
-      this.noteTitleInput = InputState.new({ placeholder: "Contoh: Animasi shuffle kartu lebih halus..." });
-      this.noteBodyInput = TextareaState.new({ placeholder: "Tulis catatan mentah atau ide perbaikan selengkapnya...\n(Shift+Enter untuk baris baru, Enter untuk langsung simpan)", rows: 12 });
-      this.dlgName = InputState.new({ placeholder: "e.g. Kira" });
-      this.dlgRole = InputState.new({ placeholder: "e.g. Frontend Architect" });
+      const kind = props()?.kind ?? "add_note";
+      const draft = getNoteDraft();
+      const targetW = props()?.worker ?? null;
+      this.notePriority = draft.priority || "med";
+      this.noteTitleInput = InputState.new({
+        placeholder: "Contoh: Animasi shuffle kartu lebih halus...",
+        value: draft.title || "",
+      });
+      this.noteBodyInput = TextareaState.new({
+        placeholder: "Tulis catatan mentah atau ide perbaikan selengkapnya...\n(Shift+Enter untuk baris baru, Ctrl+Enter untuk simpan)",
+        value: draft.body || "",
+        rows: 12,
+      });
+      this.dlgName = InputState.new({
+        placeholder: "e.g. Kira",
+        value: kind === "edit_worker" ? (targetW?.name ?? "") : "",
+      });
+      this.dlgRole = InputState.new({
+        placeholder: "e.g. Frontend Architect",
+        value: kind === "edit_worker" ? (targetW?.label ?? "") : "",
+      });
+      this.dlgTrack = kind === "edit_worker" ? (targetW?.track ?? "A") : "A";
       this.dlgDirInput = InputState.new({ placeholder: "/home/gbeda/Development/my-project" });
       this.dlgModelScope = props()?.scope ?? "default";
-      if ((props()?.kind ?? "add_note") === "add_note") {
+
+      if (kind === "add_note") {
+        // Persist draft automatically on every keystroke so closing the modal NEVER loses your work!
+        this.noteTitleInput.on("change", () => {
+          saveNoteDraft({ title: this.noteTitleInput.value() });
+        });
+        this.noteBodyInput.on("change", () => {
+          saveNoteDraft({ body: this.noteBodyInput.value() });
+        });
         this.noteTitleInput.on("submit", (_e, cx) => {
           this.noteBodyInput.focus();
           cx.notify();
         });
-        this.noteBodyInput.on("submit", (_e, cx) => {
-          const title = this.noteTitleInput.value();
-          const body = this.noteBodyInput.value().replace(/\n+$/, "");
-          if (!title.trim() && !body.trim()) return;
-          cx.spawn(async () => {
-            await addRawNote({ title, body, priority: this.notePriority }, this.snapshot);
-            const ov = props()?.overlay;
-            if (ov) closeOverlay(ov);
-          });
-        });
-        this.noteTitleInput.focus();
+        // IMPORTANT: Do NOT bind noteBodyInput.on("submit") — GPUI Textarea fires it on Shift+Enter and closed the modal!
+        if (draft.title && !draft.body) this.noteBodyInput.focus();
+        else this.noteTitleInput.focus();
       }
     }
 
@@ -105,10 +123,22 @@ export default class ImdoHarness extends View {
   async reloadAsync() {
     try {
       const snap = await loadSnapshot();
+      const prevRelKey = this.lastReleaseKey;
+      const curRelCount = Array.isArray(snap.state?.releases) ? snap.state.releases.length : 0;
+      const curVer = String(snap.state?.current_version ?? "");
+      const curRelKey = `${snap.info?.machine ?? "local"}|${curVer}|${curRelCount}`;
       this.snapshot = snap;
       this.lastDir = snap.info?.dir ?? "";
       this.mergedWorkers = mergeLiveWorkers(snap.workers, snap.tasks);
+
+      // Auto-clear ALL idle/done workers whenever a NEW release version is published!
       if (this.role === "dashboard" && !checking()) {
+        if (prevRelKey && prevRelKey.startsWith(`${snap.info?.machine ?? "local"}|`) && prevRelKey !== curRelKey) {
+          this.lastReleaseKey = curRelKey;
+          await clearAllWorkers(snap.info?.machine ?? null, `Release ${curVer || "baru"} selesai`);
+        } else {
+          this.lastReleaseKey = curRelKey;
+        }
         for (const cf of snap.conflicts ?? []) {
           if (cf.status === "open" && !this.seenConflicts.has(cf.id)) {
             this.seenConflicts.add(cf.id);

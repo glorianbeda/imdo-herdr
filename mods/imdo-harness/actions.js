@@ -5,6 +5,26 @@ import { formatResetCountdown } from "./ui.js";
 
 export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
 export const RETRY_QUEUE_KEY = "imdo.retryQueue";
+export const NOTE_DRAFT_KEY = "imdo.noteDraft";
+
+export function getNoteDraft() {
+  const d = shared(NOTE_DRAFT_KEY);
+  return d && typeof d === "object" ? { title: String(d.title ?? ""), body: String(d.body ?? ""), priority: String(d.priority ?? "med") } : { title: "", body: "", priority: "med" };
+}
+
+export function saveNoteDraft(patch) {
+  const cur = getNoteDraft();
+  setShared(NOTE_DRAFT_KEY, { ...cur, ...patch, updatedAt: Date.now() });
+}
+
+export function clearNoteDraft() {
+  setShared(NOTE_DRAFT_KEY, { title: "", body: "", priority: "med", updatedAt: 0 });
+}
+
+export function hasNoteDraft() {
+  const d = getNoteDraft();
+  return Boolean(d.title.trim() || d.body.trim());
+}
 
 export function getRetryQueue() {
   const q = shared(RETRY_QUEUE_KEY);
@@ -112,25 +132,29 @@ export function focusWorkerTerminal(worker) {
   }
 }
 
-/** Sends /clear to an existing Antigravity terminal tab so you get a fresh session without opening a new tab! */
-export async function resetAgentSession(terminalAddr, label = "Agent") {
-  if (!terminalAddr) return;
-  try {
-    await hc(["send", terminalAddr, "/clear"]);
+/** Automatically sends /clear to ALL live idle/done agent tabs on the active machine after a /release finishes. */
+export async function clearAllWorkers(targetMachine = null, reason = "Release selesai") {
+  const list = agents().filter(
+    (a) => machineOf(a.address) === (targetMachine ?? null) && (a.status === "idle" || a.status === "done")
+  );
+  let cleared = 0;
+  for (const a of list) {
+    try {
+      await hc(["send", a.address, "/clear"]);
+      cleared += 1;
+    } catch {
+      // skip unreachable/busy tab
+    }
+  }
+  if (cleared > 0) {
     notify({
-      title: `Session refreshed: ${label}`,
-      body: `Sent /clear to ${terminalAddr} (same tab, fresh context!)`,
+      title: `${reason} — ${cleared} worker di-reset`,
+      body: "Konteks semua agent tab otomatis dibersihkan (/clear).",
       level: "success",
-      timeout: 2400,
-    });
-  } catch (e) {
-    notify({
-      title: `Failed to refresh ${label}`,
-      body: String(e?.message ?? e).slice(0, 100),
-      level: "warning",
-      timeout: 3000,
+      timeout: 4500,
     });
   }
+  return cleared;
 }
 
 export async function appendEvent(evt, snapshot) {
@@ -204,6 +228,9 @@ export async function spawnWorkerSession(worker, taskPrompt, snapshot, opts = {}
           timeout: 300000,
         });
         await logDispatch(res.code === 0 ? "completed" : "failed", `[HEADLESS DONE] ${opts.summary || opts.taskId || ""}`);
+        if (res.code === 0 && opts.scope === "deploy") {
+          await clearAllWorkers(targetMachine, "Release selesai");
+        }
         bumpRev();
         notify({
           title: res.code === 0 ? `${worker.name} selesai!` : `${worker.name} gagal (code ${res.code})`,
@@ -739,7 +766,29 @@ export async function addWorker(workerSpec, snapshot) {
   return next;
 }
 
+export async function updateWorker(workerId, workerSpec, snapshot) {
+  const roleColors = { A: "#22d3ee", B: "#facc15", C: "#fb7185", discuss: "#a78bfa", deploy: "#a3e635" };
+  const roleLabels = { A: "Frontend Architect", B: "Backend Engineer", C: "Lead Verifier", discuss: "Lead Analyst", deploy: "Release Deployer" };
+  const roleNames = { A: "worker", B: "worker", C: "verifier", discuss: "analyst", deploy: "deployer" };
+  const track = workerSpec.track ?? "A";
+  const workers = (snapshot.workers ?? []).map((w) =>
+    w.id === workerId
+      ? {
+          ...w,
+          name: workerSpec.name.trim() || w.name,
+          track,
+          role: roleNames[track] ?? w.role,
+          label: workerSpec.label?.trim() || roleLabels[track] || w.label,
+          color: roleColors[track] ?? w.color,
+        }
+      : w
+  );
+  await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+  notify({ title: `Worker updated: ${workerSpec.name}`, body: `${workerSpec.label || roleLabels[track]} (Track ${track})`, level: "success", timeout: 2200 });
+}
+
 export async function removeWorker(workerId, snapshot) {
   const workers = (snapshot.workers ?? []).filter((w) => w.id !== workerId);
   await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+  notify({ title: "Worker removed", body: "Roster diperbarui.", level: "info", timeout: 2000 });
 }

@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, addWorker } from "./actions.js";
+import { addRawNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine } from "./quota.js";
 
@@ -442,7 +442,9 @@ export function renderDialog(view, t) {
   if (kind === "switch_dir") return renderSwitchDir(view, t, close);
   if (kind === "pick_model") return renderPickModel(view, t, close);
 
-  if (kind === "add_worker") {
+  if (kind === "add_worker" || kind === "edit_worker") {
+    const isEdit = kind === "edit_worker";
+    const targetWorker = p?.worker ?? null;
     const tracks = [
       { id: "A", label: "A · FE", col: "#22d3ee" },
       { id: "B", label: "B · BE", col: "#facc15" },
@@ -459,13 +461,13 @@ export function renderDialog(view, t) {
         h_flex()
           .items_center()
           .justify_between()
-          .child(div().text_size(14).font_bold().text_color(t.foreground).child("ADD WORKER AGENT"))
-          .child(neoBadge("IMDO", t.accent, "#0b0c12"))
+          .child(div().text_size(14).font_bold().text_color(t.foreground).child(isEdit ? `EDIT WORKER · ${targetWorker?.name ?? ""}` : "ADD WORKER AGENT"))
+          .child(neoBadge(isEdit ? "EDIT" : "NEW", isEdit ? t.blocked : t.accent, "#0b0c12"))
       )
       .child(
         v_flex()
           .gap(4)
-          .child(div().text_size(10).font_bold().text_color(t.muted).child("AGENT NAME"))
+          .child(div().text_size(10).font_bold().text_color(t.muted).child("NAMA WORKER"))
           .child(div().rounded(9).bg(t.canvas).border_2().border_color(t.input).px(9).py(6).text_size(12).text_color(t.foreground).child(Input.new(view.dlgName)))
       )
       .child(
@@ -477,7 +479,7 @@ export function renderDialog(view, t) {
       .child(
         v_flex()
           .gap(5)
-          .child(div().text_size(10).font_bold().text_color(t.muted).child("TRACK"))
+          .child(div().text_size(10).font_bold().text_color(t.muted).child("TRACK / DIVISI"))
           .child(
             h_flex()
               .gap(5)
@@ -510,26 +512,52 @@ export function renderDialog(view, t) {
       )
       .child(
         h_flex()
-          .justify_end()
+          .justify_between()
+          .items_center()
           .gap(8)
           .pt(4)
-          .child(neoButton("dlg-cancel", "CANCEL", t, { h: 30, onClick: close }))
           .child(
-            neoButton("dlg-submit-worker", "ADD WORKER", t, {
-              solid: true,
-              bg: t.solid,
-              fg: t.solid_foreground,
-              h: 30,
-              onClick: (_e, cx) => {
-                const name = view.dlgName.value().trim();
-                if (!name) return;
-                const label = view.dlgRole.value().trim();
-                cx.spawn(async () => {
-                  await addWorker({ name, label, track: view.dlgTrack }, view.snapshot);
-                  close();
-                });
-              },
-            })
+            isEdit && targetWorker
+              ? neoButton("dlg-del-worker", "HAPUS", t, {
+                  solid: true,
+                  bg: t.unknown,
+                  fg: "#0b0c12",
+                  h: 30,
+                  px: 10,
+                  onClick: (_e, cx) => {
+                    cx.spawn(async () => {
+                      await removeWorker(targetWorker.id, view.snapshot);
+                      close();
+                    });
+                  },
+                })
+              : div()
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .child(neoButton("dlg-cancel", "BATAL", t, { h: 30, onClick: close }))
+              .child(
+                neoButton("dlg-submit-worker", isEdit ? "SIMPAN" : "ADD WORKER", t, {
+                  solid: true,
+                  bg: t.solid,
+                  fg: t.solid_foreground,
+                  h: 30,
+                  onClick: (_e, cx) => {
+                    const name = view.dlgName.value().trim();
+                    if (!name) return;
+                    const label = view.dlgRole.value().trim();
+                    cx.spawn(async () => {
+                      if (isEdit && targetWorker) {
+                        await updateWorker(targetWorker.id, { name, label, track: view.dlgTrack }, view.snapshot);
+                      } else {
+                        await addWorker({ name, label, track: view.dlgTrack }, view.snapshot);
+                      }
+                      close();
+                    });
+                  },
+                })
+              )
           )
       );
   }
@@ -543,9 +571,11 @@ export function renderDialog(view, t) {
     saving = true;
     cx.spawn(async () => {
       await addRawNote({ title, body, priority: view.notePriority }, view.snapshot);
+      clearNoteDraft();
       close();
     });
   };
+  const draftExists = hasNoteDraft();
 
   return v_flex()
     .id("dlg-note-root")
@@ -556,7 +586,10 @@ export function renderDialog(view, t) {
     .gap(14)
     .on_key_down((e, cx) => {
       const k = String(e.key ?? "").toLowerCase();
-      if (k === "enter" && !e.modifiers?.shift && !e.modifiers?.control && !e.modifiers?.alt && !e.modifiers?.platform) {
+      // Shift+Enter ALWAYS keeps the modal open & adds a newline inside Textarea!
+      if (k === "enter" && e.modifiers?.shift) return;
+      // Ctrl+Enter / Cmd+Enter saves cleanly from anywhere inside the modal.
+      if (k === "enter" && (e.modifiers?.control || e.modifiers?.platform)) {
         cx.stop_propagation();
         submitNote(cx);
       }
@@ -574,19 +607,36 @@ export function renderDialog(view, t) {
             .child(icon("notes", 18, t.accent))
             .child(div().text_size(16).font_bold().text_color(t.foreground).child("TAMBAH RAW NOTE"))
             .child(neoBadge("/notes", t.accent, "#0b0c12", { h: 20, px: 7, size: 9.5 }))
+            .when(draftExists, (el) => el.child(neoBadge("DRAFT TERSIMPAN", t.blocked, "#0b0c12", { h: 20, px: 7, size: 8.5 })))
         )
         .child(
           h_flex()
             .gap(6)
             .items_center()
-            .child(neoBadge("ENTER: SIMPAN", t.done, "#0b0c12", { h: 20, px: 7, size: 8.5 }))
+            .child(neoBadge("CTRL+ENTER: SIMPAN", t.done, "#0b0c12", { h: 20, px: 7, size: 8.5 }))
             .child(neoBadge("SHIFT+ENTER: BARIS BARU", t.raised, t.muted, { border: t.border, h: 20, px: 7, size: 8.5 }))
+            .when(draftExists, (el) =>
+              el.child(
+                neoButton("dlg-clear-draft", "RESET DRAFT", t, {
+                  h: 24,
+                  px: 8,
+                  size: 8.5,
+                  onClick: (_e, cx) => {
+                    clearNoteDraft();
+                    view.noteTitleInput.set_value("");
+                    view.noteBodyInput.set_value("");
+                    view.notePriority = "med";
+                    cx.notify();
+                  },
+                })
+              )
+            )
             .child(
               neoButton("dlg-x-n", "", t, {
                 icon: "x",
                 h: 28,
                 px: 8,
-                tooltip: "Tutup (Esc)",
+                tooltip: "Tutup (draft tetap aman)",
                 onClick: close,
               })
             )
@@ -667,6 +717,7 @@ export function renderDialog(view, t) {
                   .cursor_pointer()
                   .on_click((_e, cx) => {
                     view.notePriority = pr;
+                    saveNoteDraft({ priority: pr });
                     cx.notify();
                   })
                   .child(pr.toUpperCase());
@@ -676,7 +727,7 @@ export function renderDialog(view, t) {
         .child(
           h_flex()
             .gap(10)
-            .child(neoButton("dlg-cancel-n", "BATAL", t, { h: 36, px: 16, size: 11.5, onClick: close }))
+            .child(neoButton("dlg-cancel-n", "SIMPAN DRAFT & TUTUP", t, { h: 36, px: 14, size: 10.5, onClick: close }))
             .child(
               neoButton("dlg-save-n", "SIMPAN NOTE", t, {
                 solid: true,

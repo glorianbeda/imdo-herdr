@@ -101,6 +101,7 @@ export function renderDiscussView(view, t) {
               openOverlay({
                 mod: "imdo-harness",
                 kind: "dialog",
+                modal: true,
                 width: 0.84,
                 height: 0.78,
                 props: { role: "dialog", kind: "add_note" },

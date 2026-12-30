@@ -2,7 +2,6 @@ import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run } from "herdr";
 import { icon, neoBadge, statusMeta } from "./ui.js";
-import { resetAgentSession } from "./actions.js";
 
 export function renderPaneHeader(_view, t) {
   const paneId = props()?.pane;
@@ -72,11 +71,7 @@ export function renderPaneHeader(_view, t) {
         .items_center()
         .gap(4)
         .flex_none()
-        .when(Boolean(p.status), (el) =>
-          el
-            .child(neoBadge(sm.label, sm.color, sm.ink, { h: 18, px: 5, size: 8.5 }))
-            .child(btn(`pane-clr-${p.pane}`, "NEW", "Segarkan sesi agent baru (/clear) di tab ini", () => resetAgentSession(p.terminal, title)))
-        )
+        .when(Boolean(p.status), (el) => el.child(neoBadge(sm.label, sm.color, sm.ink, { h: 18, px: 5, size: 8.5 })))
         .child(btn(`pane-sr-${p.pane}`, "R", "Split right", () => run("pane.split", { pane: p.pane, direction: "right" })))
         .child(btn(`pane-sd-${p.pane}`, "D", "Split down", () => run("pane.split", { pane: p.pane, direction: "down" })))
         .child(btn(`pane-zm-${p.pane}`, p.zoomed ? "-" : "Z", "Zoom pane", () => run("pane.zoom", { pane: p.pane })))
