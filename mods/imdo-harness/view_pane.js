@@ -2,13 +2,14 @@ import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run } from "herdr";
 import { icon, neoBadge, statusMeta } from "./ui.js";
+import { maskMachineIps } from "./state.js";
 
 export function renderPaneHeader(_view, t) {
   const paneId = props()?.pane;
   const p = panes().find((x) => x.pane === paneId);
   if (!p) return h_flex().size_full().bg(t.surface);
   const sm = statusMeta(p.status, t);
-  const title = p.name || p.title || p.program?.name || "Terminal";
+  const title = maskMachineIps(p.name || p.title || p.program?.name || "Terminal");
   const shortCwd = p.cwd ? p.cwd.split("/").filter(Boolean).slice(-2).join("/") : "";
 
   const btn = (id, label, tip, onClick) =>

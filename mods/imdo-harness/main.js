@@ -1,8 +1,8 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers, clearReleasedNotes, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
-import { loadSnapshot, getSharedSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY, SNAP_SEQ_KEY } from "./state.js";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, pasteImageFromClipboard, clearAllWorkers, clearReleasedNotes, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
+import { loadSnapshot, loadSshAliases, getSharedSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY, SNAP_SEQ_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
 import { renderTabsBar } from "./view_tabs.js";
@@ -109,6 +109,28 @@ export default class ImdoHarness extends View {
           this.noteBodyInput.focus();
           cx.notify();
         });
+        // Handle native Ctrl+V / Cmd+V when clipboard holds an image directly inside focused Input or Textarea!
+        const onPasteImage = (_e, cx) => {
+          const now = Date.now();
+          if (this.noteUploading || now - (this.lastPasteTriggerAt ?? 0) < 400) return;
+          this.lastPasteTriggerAt = now;
+          this.noteUploading = true;
+          cx.notify();
+          cx.spawn(async (cx) => {
+            try {
+              const res = await pasteImageFromClipboard(this.snapshot, { silentIfNoImage: true });
+              if (res?.ok && res.attachment) {
+                this.noteAttachments = [...(this.noteAttachments ?? []), res.attachment];
+                if (!isEditNote) saveNoteDraft({ attachments: this.noteAttachments });
+              }
+            } finally {
+              this.noteUploading = false;
+              cx.notify();
+            }
+          });
+        };
+        this.noteTitleInput.on("paste_other", onPasteImage);
+        this.noteBodyInput.on("paste_other", onPasteImage);
         // IMPORTANT: Do NOT bind noteBodyInput.on("submit") — GPUI Textarea fires it on Shift+Enter and closed the modal!
         if (isEditNote || (draft.title && !draft.body)) this.noteBodyInput.focus();
         else this.noteTitleInput.focus();
@@ -118,6 +140,12 @@ export default class ImdoHarness extends View {
     if (checking()) return;
 
     // ONLY the single leader view polls remote/disk on init & timer — all sibling views consume shared snapshot!
+    if (this.isLeader) {
+      cx.spawn(async (cx) => {
+        await loadSshAliases();
+        cx.notify();
+      });
+    }
     if (this.isLeader || !sharedSnap) {
       this.reload(cx, { force: this.isLeader });
     }

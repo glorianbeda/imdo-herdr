@@ -2,8 +2,8 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg, pickImagesForNote, pasteImageFromClipboard, openAttachmentLocal } from "./actions.js";
-import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg, pickImagesForNote, pasteImageFromClipboard, retryUploadAttachment, openAttachmentLocal } from "./actions.js";
+import { CUSTOM_DIR_KEY, bumpRev, machineAlias } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
 function renderSwitchMachine(t, close) {
@@ -51,7 +51,7 @@ function renderSwitchMachine(t, close) {
         .children(
           machList.map((m) => {
             const name = m.name ?? null;
-            const label = name ?? "This computer (local)";
+            const label = name ? machineAlias(name) : "This computer (local)";
             const isCurrent = name === activeMachine;
             const online = m.layout === "ready";
             const statusCol = online ? t.done : m.layout === "loading" ? t.blocked : t.unknown;
@@ -290,9 +290,9 @@ function renderSwitchDir(view, t, close) {
                 v_flex()
                   .min_w_0()
                   .child(div().text_size(11.5).font_bold().text_color(t.foreground).truncate().child(sp.name))
-                  .child(div().text_size(9.5).text_color(t.dim).truncate().child(sp.folder || (sp.machine ? `remote: ${sp.machine}` : "~")))
+                  .child(div().text_size(9.5).text_color(t.dim).truncate().child(sp.folder || (sp.machine ? `remote: ${machineAlias(sp.machine)}` : "~")))
               )
-              .child(neoBadge(sp.machine ? sp.machine : "LOCAL", sp.machine ? t.working : t.done, "#0b0c12", { h: 16, px: 5, size: 8 }))
+              .child(neoBadge(sp.machine ? machineAlias(sp.machine) : "LOCAL", sp.machine ? t.working : t.done, "#0b0c12", { h: 16, px: 5, size: 8 }))
           )
         )
     )
@@ -457,7 +457,7 @@ function renderAccountDialog(t, close) {
             .child(icon("gauge", 16, t.accent))
             .child(div().text_size(14).font_bold().text_color(t.foreground).child("AKUN ANTIGRAVITY"))
         )
-        .child(neoBadge(isRemote ? activeMachine : "LOCAL", isRemote ? t.working : t.done, "#0b0c12", { h: 19, px: 7, size: 9 }))
+        .child(neoBadge(isRemote ? machineAlias(activeMachine) : "LOCAL", isRemote ? t.working : t.done, "#0b0c12", { h: 19, px: 7, size: 9 }))
     )
     // Current account card
     .child(
@@ -719,7 +719,7 @@ function renderConfirmDeployDialog(view, t, close) {
   const targetEnv = p.targetEnv || "none";
   const deployCmd = p.deployCmd || null;
   const projectLabel = p.projectName || "workspace";
-  const machineLabel = p.machine || "LOCAL";
+  const machineLabel = p.machine ? machineAlias(p.machine) : "LOCAL";
   const curVersion = p.currentVersion || "v0.1.0";
   const pendingCount = Number(p.pendingCount ?? 0);
   const totalTasks = Number(p.totalTasks ?? 0);
@@ -1149,12 +1149,20 @@ export function renderDialog(view, t) {
     });
   };
   const handlePasteClipboard = (cx, { silentIfNoImage = false } = {}) => {
-    if (view.noteUploading) return;
+    const now = Date.now();
+    if (view.noteUploading || now - (view.lastPasteTriggerAt ?? 0) < 400) return;
+    view.lastPasteTriggerAt = now;
+    view.noteUploading = true;
+    cx.notify();
     cx.spawn(async (cx) => {
-      const res = await pasteImageFromClipboard(view.snapshot, { silentIfNoImage });
-      if (res?.ok && res.attachment) {
-        view.noteAttachments = [...(view.noteAttachments ?? []), res.attachment];
-        if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+      try {
+        const res = await pasteImageFromClipboard(view.snapshot, { silentIfNoImage });
+        if (res?.ok && res.attachment) {
+          view.noteAttachments = [...(view.noteAttachments ?? []), res.attachment];
+          if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+        }
+      } finally {
+        view.noteUploading = false;
         cx.notify();
       }
     });
@@ -1334,7 +1342,36 @@ export function renderDialog(view, t) {
                     .bg(t.canvas)
                     .border_1()
                     .border_color(att.remote ? t.done : t.border)
-                    .child(neoBadge(att.remote ? "VPS" : "LOCAL", att.remote ? t.done : t.raised, att.remote ? "#0b0c12" : t.muted, { h: 15, px: 4, size: 7.5 }))
+                    .child(
+                      isRemote && !att.remote
+                        ? neoButton(`dlg-att-up-${idx}`, "LOCAL ↑", t, {
+                            solid: true,
+                            bg: t.blocked,
+                            fg: "#0b0c12",
+                            h: 17,
+                            px: 5,
+                            size: 7.5,
+                            tooltip: "Upload ulang gambar lokal ini ke VPS (.imdo/attachments/)",
+                            onClick: (_e, cx) => {
+                              if (view.noteUploading) return;
+                              view.noteUploading = true;
+                              cx.notify();
+                              cx.spawn(async (cx) => {
+                                try {
+                                  const res = await retryUploadAttachment(att, view.snapshot);
+                                  if (res?.ok && res.attachment) {
+                                    view.noteAttachments = (view.noteAttachments ?? []).map((item, j) => (j === idx ? res.attachment : item));
+                                    if (!isEditNote) saveNoteDraft({ attachments: view.noteAttachments });
+                                  }
+                                } finally {
+                                  view.noteUploading = false;
+                                  cx.notify();
+                                }
+                              });
+                            },
+                          })
+                        : neoBadge(att.remote ? "VPS" : "LOCAL", att.remote ? t.done : t.raised, att.remote ? "#0b0c12" : t.muted, { h: 15, px: 4, size: 7.5 })
+                    )
                     .child(
                       div()
                         .id(`dlg-att-open-${idx}`)

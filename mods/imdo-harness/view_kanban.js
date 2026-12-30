@@ -49,7 +49,11 @@ function columnShell(title, count, color, t, children) {
 function taskCard(tk, t, snapshot, merged) {
   const sm = statusMeta(tk.status, t);
   const trackCol = tk.track === "A" ? "#22d3ee" : tk.track === "B" ? "#facc15" : "#fb7185";
+  // Always route RESUME / SYNC back to the worker who ALREADY holds the claim or assignment (avoids fake Nanas vs Kael conflicts!).
+  const ownerName = tk.claimWorker || tk.staleWorker || null;
   const matchWorker =
+    (ownerName ? merged.find((w) => !w.unmanaged && w.name.toLowerCase() === String(ownerName).toLowerCase()) : null) ??
+    merged.find((w) => !w.unmanaged && w.current_task === tk.id) ??
     merged.find((w) => !w.unmanaged && w.track === tk.track && w.status === "idle") ??
     merged.find((w) => !w.unmanaged && w.track === tk.track) ??
     merged[0];
@@ -172,17 +176,32 @@ function taskCard(tk, t, snapshot, merged) {
         )
         .when(!isFreshLock && !(tk.synthetic && (tk.source === "tracker" || tk.source === "worker")) && canResume && Boolean(matchWorker) && !(tk.unreleasedClaim && tk.status === "in_progress"), (el) =>
           el.child(
-            neoButton(`kb-run-${uid}`, tk.status === "pending" ? "RUN" : "RESUME", t, {
-              solid: tk.status === "interrupted" || Boolean(tk.staleLock),
-              bg: tk.status === "interrupted" || tk.staleLock ? t.unknown : tk.status === "blocked" ? t.blocked : t.raised,
-              fg: tk.status === "pending" ? t.foreground : "#0b0c12",
-              icon: "play",
-              iconSize: 9,
-              h: 20,
-              px: 6,
-              size: 8.5,
-              onClick: () => sendTaskToWorker(matchWorker, tk, snapshot),
-            })
+            h_flex()
+              .gap(4)
+              .when((tk.status === "blocked" || tk.status === "interrupted") && Boolean(tk.claimWorker || tk.staleWorker), (r) =>
+                r.child(
+                  neoButton(`kb-drop-${uid}`, "LEPAS", t, {
+                    h: 20,
+                    px: 6,
+                    size: 8.5,
+                    tooltip: `Lepas claim/assignment ${tk.claimWorker || tk.staleWorker} dari ${tk.id} agar bisa diambil worker lain`,
+                    onClick: () => releaseWorkerTask(tk.claimWorker || tk.staleWorker, snapshot, tk.id),
+                  })
+                )
+              )
+              .child(
+                neoButton(`kb-run-${uid}`, tk.status === "pending" ? "RUN" : "RESUME", t, {
+                  solid: tk.status === "interrupted" || Boolean(tk.staleLock),
+                  bg: tk.status === "interrupted" || tk.staleLock ? t.unknown : tk.status === "blocked" ? t.blocked : t.raised,
+                  fg: tk.status === "pending" ? t.foreground : "#0b0c12",
+                  icon: "play",
+                  iconSize: 9,
+                  h: 20,
+                  px: 6,
+                  size: 8.5,
+                  onClick: () => sendTaskToWorker(matchWorker, tk, snapshot),
+                })
+              )
           )
         )
     );

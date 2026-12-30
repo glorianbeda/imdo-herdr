@@ -4,6 +4,7 @@ import { run, openOverlay, spaces } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta, quotaColor } from "./ui.js";
 import { getQuota, refreshQuota } from "./quota.js";
 import { focusWorkerTerminal, spawnWorkerSession, autoDispatchTasks, switchCenterView } from "./actions.js";
+import { machineAlias } from "./state.js";
 
 function renderWorkerCard(w, t, snapshot) {
   const sm = statusMeta(w.status, t);
@@ -105,7 +106,7 @@ function renderWorkerCard(w, t, snapshot) {
           .items_center()
           .justify_between()
           .pt(2)
-          .child(div().text_size(9.5).text_color(t.dim).child(`term: ${w.terminal}`))
+          .child(div().text_size(9.5).text_color(t.dim).truncate().child(w.unmanaged ? "Live session" : (w.label || "Worker")))
           .child(div().text_size(9.5).font_bold().text_color(t.accent).child("FOCUS ->"))
       )
     );
@@ -116,7 +117,7 @@ export function renderWorkersSidebar(view, t) {
   const merged = view.mergedWorkers;
   const activeSpace = spaces().find((s) => s.active) ?? null;
   const activeMachine = activeSpace?.machine ?? null;
-  const machLabel = activeMachine ? activeMachine : "local";
+  const machLabel = activeMachine ? machineAlias(activeMachine) : "local";
   const q = getQuota(activeMachine);
   const weekly = q.buckets?.find((b) => b.window === "weekly");
   const fiveH = q.buckets?.find((b) => b.window === "5h");
@@ -208,7 +209,7 @@ export function renderWorkersSidebar(view, t) {
             .border_color(activeMachine ? t.working : t.border)
             .cursor_pointer()
             .hover((s) => s.bg(t.hover))
-            .tooltip(`Machine: ${activeMachine ?? "This computer"} — click to switch`)
+            .tooltip(`Machine: ${activeMachine ? machineAlias(activeMachine) : "This computer"} — click to switch`)
             .on_click(() =>
               openOverlay({ mod: "imdo-harness", kind: "dialog", width: 440, height: 390, props: { role: "dialog", kind: "switch_machine" } })
             )

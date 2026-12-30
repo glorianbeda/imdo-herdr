@@ -173,35 +173,40 @@ export async function attachLocalImage(localSrcPath, snapshot, displayName = nul
   const info = snapshot?.info;
   let remotePath = localDst;
   let uploaded = true;
+  let uploadError = null;
   if (info?.remote && info?.machine && info?.remoteFolder) {
     const rDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/attachments`;
     remotePath = `${rDir}/${uniqueName}`;
     try {
+      // Stream binary directly over stdin (zero MAX_ARG_STRLEN limit — works for 139KB, 5MB, 20MB+ images!)
       const upRes = await exec(
         "bash",
         [
           "-c",
-          'B64=$(base64 -w0 < "$4"); hc exec --on "$1" "mkdir -p \'$2\' && printf \'%s\' \'$B64\' | base64 -d > \'$2/$3\'"',
+          `hc exec --on "$1" --stdin sh -c 'mkdir -p "$1" && cat > "$1/$2"' _ "$2" "$3" < "$4"`,
           "_",
           info.machine,
           rDir,
           uniqueName,
           localDst,
         ],
-        { timeout: 25000 }
+        { timeout: 30000 }
       );
       if (typeof upRes.code === "number" && upRes.code !== 0) {
         uploaded = false;
+        uploadError = (upRes.stderr || upRes.stdout || `exit ${upRes.code}`).trim().slice(0, 120);
         remotePath = localDst;
       }
-    } catch {
+    } catch (e) {
       uploaded = false;
+      uploadError = String(e?.message ?? e).slice(0, 120);
       remotePath = localDst;
     }
   }
 
   return {
     ok: true,
+    uploadError,
     attachment: {
       id: `ATT-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`.toUpperCase(),
       name: origName,
@@ -214,6 +219,44 @@ export async function attachLocalImage(localSrcPath, snapshot, displayName = nul
       created_at: new Date().toISOString(),
     },
   };
+}
+
+/** Retries uploading an existing LOCAL attachment to the active remote VPS via binary stdin streaming. */
+export async function retryUploadAttachment(att, snapshot) {
+  const info = snapshot?.info;
+  if (!info?.remote || !info?.machine || !info?.remoteFolder || !att?.local_path) {
+    return { ok: false, attachment: att, reason: "no_remote_or_local_file" };
+  }
+  const uniqueName = att.filename || `img-${Date.now().toString(36)}.png`;
+  const rDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/attachments`;
+  const remotePath = `${rDir}/${uniqueName}`;
+  try {
+    const upRes = await exec(
+      "bash",
+      [
+        "-c",
+        `hc exec --on "$1" --stdin sh -c 'mkdir -p "$1" && cat > "$1/$2"' _ "$2" "$3" < "$4"`,
+        "_",
+        info.machine,
+        rDir,
+        uniqueName,
+        att.local_path,
+      ],
+      { timeout: 30000 }
+    );
+    if (typeof upRes.code === "number" && upRes.code !== 0) {
+      const errMsg = (upRes.stderr || upRes.stdout || `exit ${upRes.code}`).trim().slice(0, 100);
+      notify({ title: "Retry upload gagal", body: errMsg, level: "error", timeout: 4000 });
+      return { ok: false, attachment: att, reason: errMsg };
+    }
+    const updated = { ...att, filename: uniqueName, path: remotePath, remote: true, uploaded: true };
+    notify({ title: "Berhasil diupload ke VPS", body: `${att.name} -> .imdo/attachments/`, level: "success", timeout: 2600 });
+    return { ok: true, attachment: updated };
+  } catch (e) {
+    const errMsg = String(e?.message ?? e).slice(0, 100);
+    notify({ title: "Retry upload gagal", body: errMsg, level: "error", timeout: 4000 });
+    return { ok: false, attachment: att, reason: errMsg };
+  }
 }
 
 /** Opens the local OS file picker (even when connected to a remote VPS!) and uploads chosen images. */
@@ -329,12 +372,21 @@ export async function pasteImageFromClipboard(snapshot, { silentIfNoImage = true
     const attached = await attachLocalImage(tmpPath, snapshot, dispName || "clipboard.png");
     await exec("rm", ["-f", tmpPath], { timeout: 3000 }).catch(() => {});
     if (attached.ok && attached.attachment) {
-      notify({
-        title: "Gambar dari clipboard dilampirkan",
-        body: attached.attachment.remote ? "Langsung diupload ke VPS (.imdo/attachments/)." : "Disimpan ke .imdo/attachments/.",
-        level: "success",
-        timeout: 2600,
-      });
+      if (snapshot?.info?.remote && !attached.attachment.uploaded) {
+        notify({
+          title: "Disimpan lokal (upload VPS gagal)",
+          body: attached.uploadError || "Klik badge LOCAL pada gambar untuk coba upload ulang.",
+          level: "warning",
+          timeout: 4500,
+        });
+      } else {
+        notify({
+          title: "Gambar dari clipboard dilampirkan",
+          body: attached.attachment.remote ? "Langsung diupload ke VPS (.imdo/attachments/)." : "Disimpan ke .imdo/attachments/.",
+          level: "success",
+          timeout: 2600,
+        });
+      }
     }
     return attached;
   } catch (e) {
@@ -1000,7 +1052,21 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
         ? { ...w, status: "working", current_task: task.id, current_title: task.title }
         : w
     );
+    snapshot.workers = workers;
     await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+    // If this worker is resuming their own blocked/interrupted claim, flip it back to "active" cleanly!
+    const hasOwnBlockedClaim = (snapshot.claims ?? []).some(
+      (c) => c && c.worker === worker.name && c.task_id === task.id && c.status !== "released" && c.status !== "active"
+    );
+    if (hasOwnBlockedClaim) {
+      const nextClaims = (snapshot.claims ?? []).map((c) =>
+        c && c.worker === worker.name && c.task_id === task.id && c.status !== "released"
+          ? { ...c, status: "active", blocker_reason: null, updated_at: new Date().toISOString() }
+          : c
+      );
+      snapshot.claims = nextClaims;
+      await writeImdoJson("claims.json", { version: 1, claims: nextClaims }, snapshot.info);
+    }
   }
   const events = [
     { at: new Date().toISOString(), worker: worker.name, node: `track_${task.track.toLowerCase()}`, task: task.id, status: "working", message: `Assigned ${task.id}: ${task.title}` },
@@ -1092,35 +1158,53 @@ print(f"UPDATED={updated}")
   }
 }
 
-export async function releaseWorkerTask(workerIdOrName, snapshot) {
+export async function releaseWorkerTask(workerIdOrName, snapshot, taskId = null) {
   const target = String(workerIdOrName ?? "").trim().toLowerCase();
   if (!target) return false;
   let releasedName = "";
-  let releasedTask = "";
+  let releasedTask = taskId ? String(taskId).toUpperCase() : "";
+  const now = new Date().toISOString();
   const workers = (snapshot.workers ?? []).map((w) => {
     if (String(w.id ?? "").toLowerCase() === target || String(w.name ?? "").toLowerCase() === target) {
       releasedName = w.name;
-      releasedTask = w.current_task || "";
-      return { ...w, status: "idle", current_task: null, current_title: null, updated_at: new Date().toISOString() };
+      if (!releasedTask) releasedTask = w.current_task || "";
+      return { ...w, status: "idle", current_task: null, current_title: null, updated_at: now };
     }
     return w;
   });
   if (!releasedName) return false;
   snapshot.workers = workers;
   await writeImdoJson("workers.json", { version: 1, workers }, snapshot.info);
+
+  // Also release any matching blocked/interrupted/stale claim owned by this worker for this task!
+  if (releasedTask) {
+    const hasMatchClaim = (snapshot.claims ?? []).some(
+      (c) => c && String(c.worker ?? "").toLowerCase() === releasedName.toLowerCase() && String(c.task_id ?? "").toUpperCase() === releasedTask.toUpperCase() && c.status !== "released"
+    );
+    if (hasMatchClaim) {
+      const nextClaims = (snapshot.claims ?? []).map((c) =>
+        c && String(c.worker ?? "").toLowerCase() === releasedName.toLowerCase() && String(c.task_id ?? "").toUpperCase() === releasedTask.toUpperCase() && c.status !== "released"
+          ? { ...c, status: "released", released_at: now, updated_at: now }
+          : c
+      );
+      snapshot.claims = nextClaims;
+      await writeImdoJson("claims.json", { version: 1, claims: nextClaims }, snapshot.info);
+    }
+  }
+
   await appendEvent(
     {
       kind: "task",
       worker: "User",
       task: releasedTask || null,
       status: "completed",
-      message: `Released stale worker assignment: ${releasedName}${releasedTask ? ` (${releasedTask})` : ""}`,
+      message: `Released stale worker/claim: ${releasedName}${releasedTask ? ` (${releasedTask})` : ""}`,
     },
     snapshot
   );
   notify({
     title: `${releasedName} dilepas ke IDLE`,
-    body: releasedTask ? `Assignment ${releasedTask} dibersihkan dari workers.json.` : "Status worker direset ke idle.",
+    body: releasedTask ? `Assignment & claim ${releasedTask} dibersihkan.` : "Status worker direset ke idle.",
     level: "success",
     timeout: 2600,
   });

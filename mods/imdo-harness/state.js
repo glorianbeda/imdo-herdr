@@ -9,6 +9,73 @@ export const SELECTED_DISC_KEY = "imdo.selectedDiscussion";
 export const ACTIVE_VIEW_KEY = "imdo.activeView";
 export const CUSTOM_DIR_KEY = "imdo.customDir";
 export const PENDING_OPTS_KEY = "imdo.pendingOptions";
+export const SSH_ALIASES_KEY = "imdo.sshAliases";
+
+let sshAliasesLoaded = false;
+
+/** Parses ~/.ssh/config into { [HostName/IP]: HostAlias } so raw VPS IPs are hidden behind friendly aliases (e.g. fotola-id). */
+export async function loadSshAliases() {
+  if (checking()) return {};
+  try {
+    const raw = await readTextFile(`${home()}/.ssh/config`);
+    if (!raw) return {};
+    const map = {};
+    let currentHosts = [];
+    for (const rawLine of raw.split("\n")) {
+      const line = rawLine.replace(/#.*$/, "").trim();
+      if (!line) continue;
+      const hm = line.match(/^Host\s+(.+)$/i);
+      if (hm) {
+        currentHosts = hm[1].split(/\s+/).filter((h) => h && !/[*?!]/.test(h));
+        continue;
+      }
+      const nm = line.match(/^HostName\s+(\S+)/i);
+      if (nm && currentHosts.length > 0) {
+        const hostName = nm[1].trim();
+        // Prefer the first concrete alias defined for this HostName
+        if (hostName && !map[hostName]) {
+          map[hostName] = currentHosts[0];
+        }
+      }
+    }
+    sshAliasesLoaded = true;
+    setShared(SSH_ALIASES_KEY, map);
+    return map;
+  } catch {
+    sshAliasesLoaded = true;
+    return {};
+  }
+}
+
+export function getSshAliases() {
+  const cur = shared(SSH_ALIASES_KEY);
+  return cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {};
+}
+
+export function machineAlias(machine) {
+  if (!machine) return "local";
+  const m = String(machine).trim();
+  const map = getSshAliases();
+  return map[m] || m;
+}
+
+export function maskMachineIps(text) {
+  if (!text) return text;
+  let out = String(text);
+  const map = getSshAliases();
+  for (const [hostName, alias] of Object.entries(map)) {
+    if (!hostName || !alias || hostName === alias) continue;
+    if (out.includes(hostName)) {
+      out = out.split(hostName).join(alias);
+    }
+  }
+  return out;
+}
+
+export function formatTerminalLabel(addr) {
+  if (!addr) return "";
+  return maskMachineIps(addr);
+}
 
 // Tracks recent local writes so a background remote poll NEVER overwrites fresh user clicks with stale remote data!
 const lastLocalWriteAt = new Map();
@@ -271,14 +338,14 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
             "bash",
             [
               "-c",
-              `B64=$(base64 -w0 < "$4"); hc exec --on "$1" "mkdir -p '$2' && printf '%s' '$B64' | base64 -d > '$2/$3'"`,
+              `hc exec --on "$1" --stdin sh -c 'mkdir -p "$1" && cat > "$1/$2"' _ "$2" "$3" < "$4"`,
               "_",
               mach,
               remoteDir,
               fileName,
               path,
             ],
-            { timeout: 12000 }
+            { timeout: 15000 }
           );
           lastLocalWriteAt.set(writeKey, Date.now());
         } catch {
@@ -1222,6 +1289,15 @@ function machineOfAddress(addr) {
   return idx > 0 ? addr.slice(0, idx) : null;
 }
 
+function isTerminalAddressLike(value, rawAddr = "") {
+  const s = String(value ?? "").trim();
+  if (!s) return true;
+  if (rawAddr && (s === rawAddr || s === formatTerminalLabel(rawAddr))) return true;
+  // Matches raw Herdr terminal addresses like "149.41.209.194/t1f" or "fotola-id/t1j"
+  if (/^(?:\d{1,3}(?:\.\d{1,3}){3}|[a-zA-Z0-9._-]+)\/t[a-zA-Z0-9]+$/i.test(s)) return true;
+  return false;
+}
+
 /** Merges configured workers with live Herdr agent/terminal sessions. */
 export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
   const liveAgents = agents();
@@ -1280,17 +1356,20 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       if (isAgentWorking && (!assignedTask || (assignedTask.status !== "in_progress" && !assignedTask.unreleasedClaim))) {
         liveWorkingUntracked = true;
       }
-      liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedAgent.title || w.current_title || matchedAgent.program?.name || "Active session");
+      const cleanAgentTitle = isTerminalAddressLike(matchedAgent.title, matchedAgent.address) ? "" : matchedAgent.title;
+      const fallbackLabel = w.current_title || w.label || matchedAgent.program?.name || "Active session";
+      liveTitle = maskMachineIps(assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (cleanAgentTitle || fallbackLabel));
     } else if (matchedTerm) {
       matchedTerminals.add(matchedTerm.address);
       status = matchedTerm.status ?? "idle";
       terminal = matchedTerm.address;
       const p = livePanes.find((pn) => pn.terminal === matchedTerm.address);
       pane = p?.pane ?? null;
-      liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedTerm.title || w.current_title || "Active terminal");
+      const cleanTermTitle = isTerminalAddressLike(matchedTerm.title, matchedTerm.address) ? "" : matchedTerm.title;
+      liveTitle = maskMachineIps(assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (cleanTermTitle || w.current_title || w.label || "Active terminal"));
     } else if (assignedTask) {
       status = assignedTask.status === "in_progress" ? "working" : (assignedTask.status === "blocked" || assignedTask.status === "interrupted" ? "blocked" : "idle");
-      liveTitle = `${assignedTask.id} · ${assignedTask.title}`;
+      liveTitle = maskMachineIps(`${assignedTask.id} · ${assignedTask.title}`);
     } else {
       status = "idle";
       terminal = null;
@@ -1300,6 +1379,7 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       ...w,
       status,
       terminal,
+      displayTerminal: formatTerminalLabel(terminal),
       pane,
       machine: activeMachine,
       liveTitle,
@@ -1317,18 +1397,19 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
     const am = machineOfAddress(a.address);
     const tabIsNum = /^\d+$/.test(String(a.tab_name ?? "").trim());
     const displayName = a.pane_name || (!tabIsNum && a.tab_name ? a.tab_name : (a.program?.name || a.app || a.address));
-    const displaySub = `${a.space_name || "workspace"} · ${a.address}`;
+    const displaySub = `${a.space_name || "workspace"} · ${formatTerminalLabel(a.address)}`;
     merged.push({
       id: `live-${a.address}`,
-      name: displayName,
+      name: maskMachineIps(displayName),
       role: "session",
       track: "live",
       label: displaySub,
       status: a.status ?? "idle",
       terminal: a.address,
+      displayTerminal: formatTerminalLabel(a.address),
       pane: a.pane,
       machine: am,
-      liveTitle: a.title || a.program?.name || "Active agent session",
+      liveTitle: maskMachineIps(a.title || a.program?.name || "Active agent session"),
       app: a.program?.name ?? a.app ?? "agent",
       color: "#60a5fa",
       focused: Boolean(a.focused),

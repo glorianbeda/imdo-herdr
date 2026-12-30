@@ -4,6 +4,7 @@ import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
 import { autoDispatchTasks, sendTaskToWorker, releaseWorkerTask, switchCenterView, requestDeployConfirm, resolveDeployEnvs, updateDeployCfg, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
+import { machineAlias } from "./state.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -107,7 +108,7 @@ export function renderDashboard(view, t) {
                     .gap(6)
                     .min_w_0()
                     .flex_1()
-                    .child(div().text_size(9).font_bold().text_color(t.dim).flex_none().child(activeMachine ? activeMachine : "LOCAL"))
+                    .child(div().text_size(9).font_bold().text_color(t.dim).flex_none().child(activeMachine ? machineAlias(activeMachine) : "LOCAL"))
                     .child(div().text_size(10).font_bold().text_color(q.accountEmail ? t.accent : t.dim).truncate().child(q.accountEmail || "Not signed in"))
                 )
                 .child(
@@ -566,7 +567,10 @@ export function renderDashboard(view, t) {
               pendingTasks.slice(0, 6).map((tk) => {
                 const sm = statusMeta(tk.status, t);
                 const uid = String(tk.key || tk.id).replace(/[^a-zA-Z0-9_-]/g, "_");
+                const ownerName = tk.claimWorker || tk.staleWorker || null;
                 const worker =
+                  (ownerName ? merged.find((w) => !w.unmanaged && w.name.toLowerCase() === String(ownerName).toLowerCase()) : null) ??
+                  merged.find((w) => !w.unmanaged && w.current_task === tk.id) ??
                   merged.find((w) => !w.unmanaged && w.track === tk.track && w.status === "idle") ??
                   merged.find((w) => !w.unmanaged && w.track === tk.track) ??
                   merged[0];
