@@ -102,6 +102,13 @@ async function detectAccountEmail(machine = null) {
       [
         "-c",
         `
+        export PATH="$HOME/.local/bin:$PATH"
+        st=$(agy login --status 2>&1 || true)
+        em=$(printf '%s' "$st" | grep -oE 'Signed in as [^ ()]+' | head -n 1 | awk '{print $4}' || true)
+        if [ -n "$em" ]; then
+          echo "$em"
+          exit 0
+        fi
         for f in "$HOME/.gemini/antigravity-cli/cli.log" $(ls -1t "$HOME/.gemini/antigravity-cli/log"/cli-*.log 2>/dev/null | head -n 5); do
           [ -f "$f" ] || continue
           em=$(grep -oE 'email=[^, ]+' "$f" 2>/dev/null | tail -n 1 | cut -d= -f2 || true)
@@ -112,7 +119,7 @@ async function detectAccountEmail(machine = null) {
         done
         `,
       ],
-      { on: machine || null, timeout: 6000 }
+      { on: machine || null, timeout: 10000 }
     );
     const email = (res.stdout ?? "").trim();
     return email || null;

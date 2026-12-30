@@ -1,7 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers } from "./actions.js";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers, ACCOUNT_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals } from "./actions.js";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -20,6 +20,7 @@ export default class ImdoHarness extends View {
     this.lastRev = -1;
     this.lastDir = "";
     this.lastMachine = "";
+    this.lastAccountCmdId = String(shared(ACCOUNT_CMD_KEY)?.id ?? "");
     this.notePriority = "med";
     this.dlgTrack = "A";
     this.logKindFilter = "all";
@@ -172,6 +173,28 @@ export default class ImdoHarness extends View {
     const t = theme();
 
     // React immediately to cross-mod mutations (notes saved, option chosen, worker added) & project switches.
+    // Execute queued account commands on the persistent dashboard copy so closing the dialog NEVER cancels them!
+    if (this.role === "dashboard" && !checking()) {
+      const cmd = shared(ACCOUNT_CMD_KEY);
+      if (cmd && typeof cmd === "object" && cmd.id && cmd.id !== this.lastAccountCmdId) {
+        this.lastAccountCmdId = cmd.id;
+        cx.spawn(async () => {
+          const mk = cmd.machine ?? null;
+          if (cmd.action === "logout") {
+            await logoutAgy(mk);
+          } else if (cmd.action === "restart") {
+            await restartAllAgyTerminals(mk, { skipLoginTab: true });
+          } else if (cmd.action === "switch" || cmd.action === "login") {
+            await startAgyLogin(mk, {
+              noBrowser: Boolean(cmd.noBrowser),
+              logoutFirst: Boolean(cmd.logoutFirst),
+              restartAfter: cmd.restartAfter !== false,
+            });
+          }
+        });
+      }
+    }
+
     const rev = Number(shared(REV_KEY) ?? 0);
     const curDir = resolveProjectDir().dir;
     const curMachine = getActiveMachine();

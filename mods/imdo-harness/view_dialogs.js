@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, logoutAgy, startAgyLogin, restartAllAgyTerminals } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
@@ -504,8 +504,8 @@ function renderAccountDialog(t, close) {
             h: 36,
             size: 10.5,
             onClick: () => {
+              queueAccountCmd({ action: "switch", machine: activeMachine, noBrowser: isRemote, logoutFirst: true, restartAfter: true });
               close();
-              startAgyLogin(activeMachine, { noBrowser: isRemote, logoutFirst: true, restartAfter: true });
             },
           }).w_full()
         )
@@ -520,8 +520,8 @@ function renderAccountDialog(t, close) {
                 h: 32,
                 size: 10,
                 onClick: () => {
+                  queueAccountCmd({ action: "login", machine: activeMachine, noBrowser: false, logoutFirst: false, restartAfter: true });
                   close();
-                  startAgyLogin(activeMachine, { noBrowser: false, logoutFirst: false, restartAfter: true });
                 },
               }).flex_1()
             )
@@ -533,8 +533,8 @@ function renderAccountDialog(t, close) {
                 h: 32,
                 size: 10,
                 onClick: () => {
+                  queueAccountCmd({ action: "login", machine: activeMachine, noBrowser: true, logoutFirst: false, restartAfter: true });
                   close();
-                  startAgyLogin(activeMachine, { noBrowser: true, logoutFirst: false, restartAfter: true });
                 },
               }).flex_1()
             )
@@ -549,11 +549,9 @@ function renderAccountDialog(t, close) {
                 fg: "#0b0c12",
                 h: 30,
                 size: 10,
-                onClick: (_e, cx) => {
-                  cx.spawn(async () => {
-                    await logoutAgy(activeMachine);
-                    cx.notify();
-                  });
+                onClick: () => {
+                  queueAccountCmd({ action: "logout", machine: activeMachine });
+                  close();
                 },
               }).flex_1()
             )
@@ -562,8 +560,8 @@ function renderAccountDialog(t, close) {
                 h: 30,
                 size: 9.5,
                 onClick: () => {
+                  queueAccountCmd({ action: "restart", machine: activeMachine });
                   close();
-                  restartAllAgyTerminals(activeMachine, { skipLoginTab: true });
                 },
               }).flex_1()
             )

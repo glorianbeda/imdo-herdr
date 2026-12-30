@@ -6,6 +6,12 @@ import { formatResetCountdown } from "./ui.js";
 export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
 export const RETRY_QUEUE_KEY = "imdo.retryQueue";
 export const NOTE_DRAFT_KEY = "imdo.noteDraft";
+export const ACCOUNT_CMD_KEY = "imdo.accountCmd";
+
+/** Sends an account action to the persistent Dashboard view so closing the dialog never cancels async tasks! */
+export function queueAccountCmd(spec) {
+  setShared(ACCOUNT_CMD_KEY, { ...spec, id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}` });
+}
 
 export function getNoteDraft() {
   const d = shared(NOTE_DRAFT_KEY);
@@ -193,6 +199,15 @@ export async function restartAllAgyTerminals(targetMachine = null, { skipLoginTa
   // Snapshot unique tabs (preserving tab name, space, and guessed track model)
   const seenTabs = new Set();
   const plan = [];
+  const loginTabsToClose = [];
+  for (const sp of spaces()) {
+    if ((sp.machine ?? null) !== mk) continue;
+    for (const tb of sp.tabs ?? []) {
+      if (/^agy\s+login$/i.test(String(tb.name ?? "").trim())) {
+        loginTabsToClose.push(tb.id);
+      }
+    }
+  }
   for (const a of targets) {
     if (seenTabs.has(a.tab)) continue;
     seenTabs.add(a.tab);
@@ -209,9 +224,12 @@ export async function restartAllAgyTerminals(targetMachine = null, { skipLoginTa
     });
   }
 
-  // Close old tabs cleanly (exits old account process) then reopen fresh agy tabs with the same name & model!
+  // Close old agy tabs + leftover AGY Login tabs cleanly
   for (const item of plan) {
     run("tab.close", { id: item.tabId, confirmed: true });
+  }
+  for (const lid of loginTabsToClose) {
+    run("tab.close", { id: lid, confirmed: true });
   }
   // Brief non-blocking yield so core finishes closing old tabs before reopening fresh ones
   await exec("bash", ["-c", "sleep 0.8"], { timeout: 3000 }).catch(() => {});
