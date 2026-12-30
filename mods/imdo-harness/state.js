@@ -5,6 +5,61 @@ export const SELECTED_NODE_KEY = "imdo.selectedNode";
 export const SELECTED_DISC_KEY = "imdo.selectedDiscussion";
 export const ACTIVE_VIEW_KEY = "imdo.activeView";
 export const CUSTOM_DIR_KEY = "imdo.customDir";
+export const PENDING_OPTS_KEY = "imdo.pendingOptions";
+
+// Tracks recent local writes so a background 8s remote poll NEVER overwrites fresh user clicks with stale remote data!
+const lastLocalWriteAt = new Map();
+const remoteWriteChain = new Map();
+
+function pendingKey(machine, discId, qId) {
+  return `${machine ?? "local"}|${discId}|${qId}`;
+}
+
+export function setPendingOption(machine, discId, qId, optionKey) {
+  const cur = shared(PENDING_OPTS_KEY);
+  const map = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {};
+  map[pendingKey(machine, discId, qId)] = { selected: optionKey, at: Date.now() };
+  setShared(PENDING_OPTS_KEY, map);
+}
+
+export function clearPendingOptionsFor(machine, discId) {
+  const cur = shared(PENDING_OPTS_KEY);
+  if (!cur || typeof cur !== "object") return;
+  const prefix = `${machine ?? "local"}|${discId}|`;
+  const next = {};
+  let changed = false;
+  for (const [k, v] of Object.entries(cur)) {
+    if (k.startsWith(prefix)) changed = true;
+    else next[k] = v;
+  }
+  if (changed) setShared(PENDING_OPTS_KEY, next);
+}
+
+function applyPendingOptions(machine, discussions) {
+  const cur = shared(PENDING_OPTS_KEY);
+  if (!cur || typeof cur !== "object" || !Array.isArray(discussions)) return discussions;
+  const mk = machine ?? "local";
+  const now = Date.now();
+  const nextDiscs = discussions.map((d) => {
+    if (!Array.isArray(d.questions)) return d;
+    let touched = false;
+    const questions = d.questions.map((q) => {
+      const p = cur[`${mk}|${d.id}|${q.id}`];
+      if (!p || now - (p.at ?? 0) > 120000) return q;
+      if (q.selected === p.selected) return q;
+      touched = true;
+      return { ...q, selected: p.selected };
+    });
+    if (!touched) return d;
+    const allChosen = questions.length > 0 && questions.every((q) => Boolean(q.selected));
+    return {
+      ...d,
+      questions,
+      status: d.status === "planned" ? "planned" : allChosen ? "decided" : "awaiting_user",
+    };
+  });
+  return nextDiscs;
+}
 
 export function bumpRev() {
   const cur = Number(shared(REV_KEY) ?? 0);
@@ -148,35 +203,55 @@ export async function writeImdoJson(fileName, data, info = resolveProjectDir()) 
     }
   }
 
-  // Mirror state to remote project folder via base64 so remote files are never truncated to 0 bytes!
-  if (info?.remote && info?.machine && info?.remoteFolder) {
-    try {
-      const remoteDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo`;
-      await exec(
-        "bash",
-        [
-          "-c",
-          `B64=$(base64 -w0 < "$4"); hc exec --on "$1" "mkdir -p '$2' && printf '%s' '$B64' | base64 -d > '$2/$3'"`,
-          "_",
-          info.machine,
-          remoteDir,
-          fileName,
-          path,
-        ],
-        { timeout: 12000 }
-      );
-    } catch {
-      // local copy is already safely persisted
-    }
+  // Mark timestamp immediately so background remote polling won't revert this local write!
+  const writeKey = `${info?.machine ?? "local"}|${fileName}`;
+  if (ok) {
+    lastLocalWriteAt.set(writeKey, Date.now());
+    bumpRev();
   }
 
-  if (ok) bumpRev();
+  // Mirror state to remote project folder sequentially via base64 so rapid clicks NEVER arrive out of order!
+  if (info?.remote && info?.machine && info?.remoteFolder) {
+    const prevChain = remoteWriteChain.get(writeKey) ?? Promise.resolve();
+    const remoteDir = `${info.remoteFolder.replace(/\/$/, "")}/.imdo`;
+    const mach = info.machine;
+    const nextChain = prevChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await exec(
+            "bash",
+            [
+              "-c",
+              `B64=$(base64 -w0 < "$4"); hc exec --on "$1" "mkdir -p '$2' && printf '%s' '$B64' | base64 -d > '$2/$3'"`,
+              "_",
+              mach,
+              remoteDir,
+              fileName,
+              path,
+            ],
+            { timeout: 12000 }
+          );
+          lastLocalWriteAt.set(writeKey, Date.now());
+        } catch {
+          // local copy is already safely persisted
+        }
+      });
+    remoteWriteChain.set(writeKey, nextChain);
+  }
+
   return ok;
 }
 
-/** Pulls remote JSON if non-empty & valid AND mirrors it to local disk cache for offline resilience. */
+/** Pulls remote JSON if non-empty & valid AND mirrors it to local disk cache for offline resilience.
+ *  Skips overwriting local file for 15s after a local write to prevent stale poll clobbering! */
 async function readJsonWithRemote(info, fileName, fallback) {
   const localPath = `${imdoBase(info)}/${fileName}`;
+  const writeKey = `${info?.machine ?? "local"}|${fileName}`;
+  const recentWrite = Date.now() - (lastLocalWriteAt.get(writeKey) ?? 0) < 15000;
+  if (recentWrite) {
+    return readJsonSafe(localPath, fallback);
+  }
   if (info?.remote && info?.machine && info?.remoteFolder && !checking()) {
     try {
       const remotePath = `${info.remoteFolder.replace(/\/$/, "")}/.imdo/${fileName}`;
@@ -459,7 +534,7 @@ export async function loadSnapshot() {
   ]);
 
   const notes = Array.isArray(notesRes.data?.notes) ? notesRes.data.notes : [];
-  const discussions = normalizeDiscussions(discRes.data);
+  const discussions = applyPendingOptions(info?.machine ?? null, normalizeDiscussions(discRes.data));
   const rawWorkers = Array.isArray(workersRes.data?.workers) && workersRes.data.workers.length > 0
     ? workersRes.data.workers
     : defaultWorkers();

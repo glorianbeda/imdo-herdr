@@ -1,5 +1,5 @@
 import { run, hc, exec, notify, shared, setShared, agents, spaces } from "herdr";
-import { writeImdoJson, bumpRev, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
+import { writeImdoJson, bumpRev, setPendingOption, clearPendingOptionsFor, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
 import { resolveModelForTrack, shortModelLabel, getQuota, refreshQuota, refreshModels } from "./quota.js";
 import { formatResetCountdown } from "./ui.js";
 
@@ -794,6 +794,9 @@ export async function resetNoteToRaw(noteId, snapshot) {
 }
 
 export async function selectDiscussionOption(discId, questionId, optionKey, snapshot) {
+  // Store immediately in shared state so NO background poll can ever erase your click!
+  setPendingOption(snapshot?.info?.machine ?? null, discId, questionId, optionKey);
+
   const discussions = (snapshot.discussions ?? []).map((d) => {
     if (d.id !== discId) return d;
     const questions = (d.questions ?? []).map((q) =>
@@ -803,7 +806,7 @@ export async function selectDiscussionOption(discId, questionId, optionKey, snap
     return {
       ...d,
       questions,
-      status: allChosen ? "decided" : "awaiting_user",
+      status: d.status === "planned" ? "planned" : allChosen ? "decided" : "awaiting_user",
       updated_at: new Date().toISOString(),
     };
   });
@@ -839,6 +842,7 @@ export async function pickAllRecommended(discId, snapshot) {
     if (d.id !== discId) return d;
     const questions = (d.questions ?? []).map((q) => {
       const rec = (q.options ?? []).find((o) => o.recommended) ?? (q.options ?? [])[0];
+      if (rec) setPendingOption(snapshot?.info?.machine ?? null, discId, q.id, rec.key);
       return rec ? { ...q, selected: rec.key } : q;
     });
     return { ...d, questions, status: "decided", updated_at: new Date().toISOString() };
@@ -896,6 +900,7 @@ export async function triggerImprovementsForDiscussion(disc, snapshot, mergedWor
     .join("; ");
   const prompt = `/improvements ${disc.id} — Topic: "${disc.topic}". Pilihan final user dari UI: ${summaryChoices}. Baca .imdo/discussions.json dan generate PRD + Master Tracker + Sub-Tasks Track A/B/C sesuai seluruh pilihan user. Setelah selesai, ubah status ${disc.id} menjadi "planned" di .imdo/discussions.json dan .imdo/notes.json.`;
   setShared(SELECTED_DISC_KEY, disc.id);
+  clearPendingOptionsFor(snapshot?.info?.machine ?? null, disc.id);
 
   // Immediately mark note & discussion as "planned" so the KIRIM /IMPROVEMENTS button disappears cleanly!
   const targetNoteId = disc.note_id || disc.id;
