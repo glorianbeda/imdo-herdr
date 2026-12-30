@@ -84,6 +84,9 @@ function taskCard(tk, t, snapshot, merged) {
             .when(Boolean(tk.olderFolder && tk.folderName), (el) =>
               el.child(neoBadge(tk.folderName.replace("_improvements", ""), t.raised, t.blocked, { border: t.blocked, h: 15, px: 4, size: 7.5 }))
             )
+            .when(Boolean(tk.sourceVerifierTask), (el) =>
+              el.child(neoBadge(`FROM ${tk.sourceVerifierTask}`, t.raised, "#fb7185", { border: "#fb7185", h: 15, px: 4, size: 7.5 }))
+            )
             .when(Boolean(tk.synthetic), (el) =>
               el.child(neoBadge(String(tk.source || "CLAIM").toUpperCase(), t.raised, t.unknown, { border: t.unknown, h: 15, px: 4, size: 7.5 }))
             )

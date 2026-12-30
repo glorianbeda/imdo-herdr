@@ -1,7 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
-import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { getRetryQueue, getNoteDraft, saveNoteDraft, pasteImageFromClipboard, clearAllWorkers, clearReleasedNotes, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
+import { props, theme, shared, setShared, window, checking, notify, closeOverlay } from "herdr";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, pasteImageFromClipboard, clearAllWorkers, clearReleasedNotes, sendTaskToWorker, checkQuotaReady, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
 import { loadSnapshot, loadSshAliases, getSharedSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY, SNAP_SEQ_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -249,6 +249,78 @@ export default class ImdoHarness extends View {
           title: `Worker Conflict: ${cf.target}`,
           body: cf.summary || "Klik DISCUSS FIX di Dashboard untuk bahas penyelesaiannya.",
           level: "warning",
+          timeout: 6000,
+        });
+      }
+    }
+
+    // Auto-dispatch newly created Verifier follow-up tasks (sourceVerifierTask: Cxx) straight to an idle matching Track A/B worker!
+    const followups = (snap.tasks ?? []).filter(
+      (tk) =>
+        Boolean(tk.sourceVerifierTask) &&
+        tk.status === "pending" &&
+        !tk.locked &&
+        !tk.synthetic &&
+        !tk.unreleasedClaim &&
+        (tk.track === "A" || tk.track === "B")
+    );
+    if (followups.length > 0 && !snap.scanOffline) {
+      const dispatchedKey = "imdo.autoDispatchedFollowups";
+      const curRaw = shared(dispatchedKey);
+      const dispatchedMap = curRaw && typeof curRaw === "object" && !Array.isArray(curRaw) ? { ...curRaw } : {};
+      const mk = snap.info?.machine ?? "local";
+      const qCheck = checkQuotaReady(snap.info?.machine ?? null);
+      if (qCheck.ok) {
+        for (const tk of followups) {
+          const fk = `${mk}|${tk.key || tk.id}`;
+          if (dispatchedMap[fk]) continue;
+          const candidate = (this.mergedWorkers ?? []).find(
+            (w) => !w.unmanaged && w.track === tk.track && w.status !== "working" && w.status !== "blocked"
+          );
+          if (!candidate) continue;
+          dispatchedMap[fk] = new Date().toISOString();
+          setShared(dispatchedKey, dispatchedMap);
+          cx.spawn(async () => {
+            const ok = await sendTaskToWorker(candidate, tk, snap);
+            if (ok) {
+              notify({
+                title: `Auto-assigned ${tk.id} -> ${candidate.name}`,
+                body: `Temuan verifier ${tk.sourceVerifierTask} langsung dikirim ke Track ${tk.track}.`,
+                level: "success",
+                timeout: 4800,
+              });
+            } else {
+              const latest = shared(dispatchedKey);
+              if (latest && typeof latest === "object") {
+                const next = { ...latest };
+                delete next[fk];
+                setShared(dispatchedKey, next);
+              }
+            }
+          });
+          // Dispatch one per cycle to stay well under exec limits & avoid race conditions
+          break;
+        }
+      }
+    }
+
+    // Notify once when ALL follow-up tasks spawned from a blocked Verifier task (Cxx) are completed!
+    const allTasks = snap.tasks ?? [];
+    const byVerifier = new Map();
+    for (const tk of allTasks) {
+      if (!tk.sourceVerifierTask) continue;
+      if (!byVerifier.has(tk.sourceVerifierTask)) byVerifier.set(tk.sourceVerifierTask, []);
+      byVerifier.get(tk.sourceVerifierTask).push(tk);
+    }
+    this.notifiedReverify = this.notifiedReverify ?? new Set();
+    for (const [cid, list] of byVerifier.entries()) {
+      const cTask = allTasks.find((t) => t.id === cid && t.status === "blocked");
+      if (cTask && list.length > 0 && list.every((x) => x.status === "completed") && !this.notifiedReverify.has(cid)) {
+        this.notifiedReverify.add(cid);
+        notify({
+          title: `Siap Re-Verify ${cid}!`,
+          body: `Semua follow-up (${list.map((x) => x.id).join(", ")}) sudah selesai.`,
+          level: "success",
           timeout: 6000,
         });
       }

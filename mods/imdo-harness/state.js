@@ -669,7 +669,8 @@ async function scanTasks(info) {
             STATUS=$(head -n 45 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?Status(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Status(\\*\\*)?\\s*\\|' 2>/dev/null | grep -viE 'sebelumnya|previous|transition|aturan|rule' | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
             ASSIGNEE=$(head -n 45 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?Assignee(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Assignee(\\*\\*)?\\s*\\|' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
             BLOCKER=$(head -n 65 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?(Blocker|Tertahan|Alasan|Reason)(\\*\\*)?\\s*[:|]' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" | cut -c1-160 || true)
-            printf 'TASK_ROW%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$FN_IMP" "$SEP" "$t" "$SEP" "$FN" "$SEP" "$TITLE" "$SEP" "$STATUS" "$SEP" "$ASSIGNEE" "$SEP" "$BLOCKER"
+            FOLLOWUP=$(head -n 45 "$t" | grep -iE '^\\s*([-*•]\\s+)?(\\*\\*)?(Source\\s+Verifier\\s+Task|Follow[-\\s]?Up\\s+For)(\\*\\*)?\\s*[:|]' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" | cut -c1-80 || true)
+            printf 'TASK_ROW%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$FN_IMP" "$SEP" "$t" "$SEP" "$FN" "$SEP" "$TITLE" "$SEP" "$STATUS" "$SEP" "$ASSIGNEE" "$SEP" "$BLOCKER" "$SEP" "$FOLLOWUP"
           done
         fi
       done
@@ -746,6 +747,9 @@ async function scanTasks(info) {
         const rawStatus = parts[6] ?? "";
         const rawAssignee = parts[7] ?? "";
         const rawBlocker = parts[8] ?? "";
+        const rawFollowup = parts[9] ?? "";
+        const sourceVerifierMatch = rawFollowup.match(/\b(C\d{1,3})\b/i);
+        const sourceVerifierTask = sourceVerifierMatch ? sourceVerifierMatch[1].toUpperCase() : null;
         const matchId = fileName.match(/^([ABC]\d+)-(?:task-)?(.+)\.md$/i);
         if (!matchId) continue;
         const id = matchId[1].toUpperCase();
@@ -825,6 +829,7 @@ async function scanTasks(info) {
           lockAgeSec: lockInfo?.ageSec ?? 0,
           statusMismatch,
           blockerReason: blockerReason || null,
+          sourceVerifierTask,
           synthetic: false,
           source: "file",
         });

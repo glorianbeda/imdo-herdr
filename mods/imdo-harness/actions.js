@@ -1041,10 +1041,15 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
     : isRecovery
       ? ` [RECOVERY/RESUME: Task sebelumnya belum selesai (${task.blockerReason || task.status}). Periksa git status/diff, selesaikan blocker/sisa perubahan, dan JANGAN tandai COMPLETED sebelum verifikasi lulus penuh!]`
       : "";
+  const verifierClause = task.track === "C"
+    ? ` [ATURAN TRACK C VERIFIER: Jika ada error, test gagal, atau tambahan perubahan yang perlu dikerjakan Track A atau Track B, DILARANG hanya menulis teks lalu berhenti! WAJIB langsung buat file task baru (A<next>-task-fix-<slug>.md atau B<next>-task-fix-<slug>.md) dengan '- **Source Verifier Task**: ${task.id}' & '- **Status**: 🟡 PENDING', daftarkan ke Master Tracker terkait, tandai ${task.id} sebagai ⛔ BLOCKED dengan '**Blocker**: Menunggu <newID>', dan lepas lock ${task.id}.lock agar Harness otomatis menugaskan task baru itu ke worker terkait!]`
+    : task.sourceVerifierTask
+      ? ` [FOLLOW-UP DARI VERIFIER ${task.sourceVerifierTask}: Setelah fix lulus penuh & task ini 🟢 COMPLETED, jika tidak ada follow-up terbuka lain untuk ${task.sourceVerifierTask}, kembalikan status ${task.sourceVerifierTask} dari ⛔ BLOCKED menjadi 🟡 PENDING (siap re-verify)!]`
+      : "";
   const taskPathHint = task.path ? `Read ${task.path} and ` : "";
   const prompt = isMissingTrackerFile
     ? `Sync ghost tracker entry ${task.id} — Worker: ${worker.name} (${worker.label}).${recoveryClause}`
-    : `/do ${task.id} — Worker: ${worker.name} (${worker.label}). ${taskPathHint}execute strictly within Track ${task.track} boundaries.${recoveryClause} Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user. HANYA tandai COMPLETED dan lepas lock/claim setelah seluruh kriteria & verifikasi benar-benar lulus.`;
+    : `/do ${task.id} — Worker: ${worker.name} (${worker.label}). ${taskPathHint}execute strictly within Track ${task.track} boundaries.${recoveryClause}${verifierClause} Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user. HANYA tandai COMPLETED dan lepas lock/claim setelah seluruh kriteria & verifikasi benar-benar lulus.`;
   // Only mark worker as "working" for real tasks (never trap workers on ghost missing-file tracker entries!)
   if (!isMissingTrackerFile) {
     const workers = (snapshot.workers ?? []).map((w) =>
