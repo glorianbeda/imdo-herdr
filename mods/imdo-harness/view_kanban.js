@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
-import { sendTaskToWorker, dismissTrackerTask, releaseWorkerTask, autoDispatchTasks, switchCenterView, triggerDiscussForNote, triggerImprovementsForDiscussion, requestDeployConfirm, focusWorkerTerminal } from "./actions.js";
+import { sendTaskToWorker, dismissTrackerTask, releaseWorkerTask, unlockTaskLock, autoDispatchTasks, switchCenterView, triggerDiscussForNote, triggerImprovementsForDiscussion, requestDeployConfirm, focusWorkerTerminal } from "./actions.js";
 
 function columnShell(title, count, color, t, children) {
   return v_flex()
@@ -58,8 +58,10 @@ function taskCard(tk, t, snapshot, merged) {
     merged.find((w) => !w.unmanaged && w.track === tk.track) ??
     merged[0];
   const uid = String(tk.key || tk.id).replace(/[^a-zA-Z0-9_-]/g, "_");
-  const isFreshLock = Boolean(tk.locked && !tk.staleLock);
-  const canResume = tk.status === "pending" || tk.status === "blocked" || tk.status === "interrupted" || Boolean(tk.staleLock);
+  const ownerIsIdle = Boolean(matchWorker && (matchWorker.status === "idle" || matchWorker.status === "done"));
+  const hasLeftoverLock = Boolean(tk.locked && (tk.staleLock || tk.status === "blocked" || tk.status === "interrupted" || ownerIsIdle));
+  const isFreshLock = Boolean(tk.locked && !hasLeftoverLock);
+  const canResume = tk.status === "pending" || tk.status === "blocked" || tk.status === "interrupted" || hasLeftoverLock;
   const borderCol =
     tk.status === "blocked"
       ? t.blocked
@@ -181,28 +183,33 @@ function taskCard(tk, t, snapshot, merged) {
           el.child(
             h_flex()
               .gap(4)
-              .when((tk.status === "blocked" || tk.status === "interrupted") && Boolean(tk.claimWorker || tk.staleWorker), (r) =>
+              .when(hasLeftoverLock || ((tk.status === "blocked" || tk.status === "interrupted") && Boolean(tk.claimWorker || tk.staleWorker)), (r) =>
                 r.child(
-                  neoButton(`kb-drop-${uid}`, "LEPAS", t, {
+                  neoButton(`kb-drop-${uid}`, hasLeftoverLock && !(tk.claimWorker || tk.staleWorker) ? "UNLOCK" : "LEPAS", t, {
                     h: 20,
                     px: 6,
                     size: 8.5,
-                    tooltip: `Lepas claim/assignment ${tk.claimWorker || tk.staleWorker} dari ${tk.id} agar bisa diambil worker lain`,
-                    onClick: () => releaseWorkerTask(tk.claimWorker || tk.staleWorker, snapshot, tk.id),
+                    tooltip: hasLeftoverLock
+                      ? `Hapus lock sisa ${tk.id}.lock & lepas claim agar bisa di-RESUME`
+                      : `Lepas claim/assignment ${tk.claimWorker || tk.staleWorker} dari ${tk.id} agar bisa diambil worker lain`,
+                    onClick: async () => {
+                      if (hasLeftoverLock) await unlockTaskLock(tk, snapshot);
+                      if (tk.claimWorker || tk.staleWorker) await releaseWorkerTask(tk.claimWorker || tk.staleWorker, snapshot, tk.id);
+                    },
                   })
                 )
               )
               .child(
                 neoButton(`kb-run-${uid}`, tk.status === "pending" ? "RUN" : "RESUME", t, {
-                  solid: tk.status === "interrupted" || Boolean(tk.staleLock),
-                  bg: tk.status === "interrupted" || tk.staleLock ? t.unknown : tk.status === "blocked" ? t.blocked : t.raised,
-                  fg: tk.status === "pending" ? t.foreground : "#0b0c12",
+                  solid: tk.status === "interrupted" || hasLeftoverLock || tk.status === "blocked",
+                  bg: tk.status === "interrupted" || tk.staleLock ? t.unknown : tk.status === "blocked" || hasLeftoverLock ? t.blocked : t.raised,
+                  fg: tk.status === "pending" && !hasLeftoverLock ? t.foreground : "#0b0c12",
                   icon: "play",
                   iconSize: 9,
                   h: 20,
                   px: 6,
                   size: 8.5,
-                  onClick: () => sendTaskToWorker(matchWorker, tk, snapshot),
+                  onClick: () => sendTaskToWorker(matchWorker, tk, snapshot, { unlockIfBlocked: hasLeftoverLock }),
                 })
               )
           )

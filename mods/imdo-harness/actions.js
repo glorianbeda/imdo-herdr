@@ -1007,14 +1007,15 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
     }
   }
 
-  // Pre-dispatch collision guard: refuse duplicate assignment or active claim collision (stale >30m locks can be explicitly resumed!).
+  // Pre-dispatch collision guard: refuse duplicate assignment or active running lock (blocked/interrupted/stale locks can be explicitly resumed!).
   const holder = (snapshot.workers ?? []).find(
     (w) => w.id !== worker.id && w.current_task === task.id && w.status !== "idle" && w.status !== "done"
   );
   const claimHolder = (snapshot.claims ?? []).find(
     (c) => c.status !== "released" && c.worker !== worker.name && c.task_id === task.id
   );
-  const activeFreshLock = Boolean(task.locked && !task.staleLock);
+  const canForceUnlock = Boolean(opts.unlockIfBlocked || task.staleLock || task.status === "blocked" || task.status === "interrupted");
+  const activeFreshLock = Boolean(task.locked && !canForceUnlock);
   if (holder || claimHolder || activeFreshLock) {
     const otherName = holder?.name ?? claimHolder?.worker ?? "another worker";
     await recordConflict(
@@ -1050,6 +1051,11 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
   const prompt = isMissingTrackerFile
     ? `Sync ghost tracker entry ${task.id} — Worker: ${worker.name} (${worker.label}).${recoveryClause}`
     : `/do ${task.id} — Worker: ${worker.name} (${worker.label}). ${taskPathHint}execute strictly within Track ${task.track} boundaries.${recoveryClause}${verifierClause} Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user. HANYA tandai COMPLETED dan lepas lock/claim setelah seluruh kriteria & verifikasi benar-benar lulus.`;
+  // Clear leftover lockfile before resuming a blocked/interrupted/stale task so the worker starts cleanly!
+  if (task.locked && canForceUnlock && task.folder && task.id) {
+    await unlockTaskLock(task, snapshot, { silent: true });
+  }
+
   // Only mark worker as "working" for real tasks (never trap workers on ghost missing-file tracker entries!)
   if (!isMissingTrackerFile) {
     const workers = (snapshot.workers ?? []).map((w) =>
@@ -1159,6 +1165,28 @@ print(f"UPDATED={updated}")
     return false;
   } catch (e) {
     notify({ title: `Gagal menutup ${tid}`, body: String(e?.message ?? e).slice(0, 100), level: "error", timeout: 4000 });
+    return false;
+  }
+}
+
+export async function unlockTaskLock(task, snapshot, { silent = false } = {}) {
+  if (!task?.folder || !task?.id) return false;
+  const tid = String(task.id).toUpperCase();
+  const lockPath = `${task.folder.replace(/\/$/, "")}/tasks/.locks/${tid}.lock`;
+  const targetMachine = snapshot?.info?.remote ? snapshot.info.machine : null;
+  try {
+    await exec("rm", ["-f", lockPath], { on: targetMachine, timeout: 8000 });
+    task.locked = false;
+    task.staleLock = false;
+    if (!silent) {
+      bumpRev();
+      notify({ title: `Lock ${tid} dilepas`, body: `${tid}.lock dihapus — task siap di-RESUME.`, level: "success", timeout: 2600 });
+    }
+    return true;
+  } catch (e) {
+    if (!silent) {
+      notify({ title: `Gagal unlock ${tid}`, body: String(e?.message ?? e).slice(0, 90), level: "error", timeout: 3500 });
+    }
     return false;
   }
 }
