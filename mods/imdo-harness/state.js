@@ -341,35 +341,152 @@ export function normalizeDiscussions(data) {
     });
 }
 
+const STALE_LOCK_SECONDS = 1800; // 30 minutes
+const SEP = ";;IMDO;;";
+
 function parseTaskStatus(text) {
-  if (/COMPLETED|SELESAI/i.test(text)) return "completed";
-  if (/IN[_\s-]*PROGRESS/i.test(text)) return "in_progress";
-  return "pending";
+  const s = String(text ?? "").trim();
+  if (!s) return null;
+  // Check negative / incomplete / blocked / interrupted signals FIRST so "belum selesai" or "not completed" never matches completed!
+  if (/\b(BELUM\s+SELESAI|BELUM\s+DONE|NOT\s+COMPLETED|NOT\s+DONE|UNCOMPLETED|INCOMPLETE|BUKAN\s+SELESAI|PARTIAL|BLOCKED|TERTAHAN|FAILED|FAIL|ERROR|GAGAL)\b|(?:⛔|❌|🔴)/iu.test(s)) {
+    return "blocked";
+  }
+  if (/\b(INTERRUPTED|DISCONNECTED|TERPUTUS|PUTUS|CRASH(?:ED)?|ABORTED|CANCEL(?:L)?ED|STALE|TIMEOUT)\b|(?:⚠️|🔌)/iu.test(s)) {
+    return "interrupted";
+  }
+  if (/\b(IN[_\s-]*PROGRESS|RUNNING|WORKING|SEDANG\s+DIKERJAKAN)\b|🔵/iu.test(s)) {
+    return "in_progress";
+  }
+  if (/\b(PENDING|TODO|WAITING|QUEUED|MENUNGGU|PLANNED|OPEN)\b|(?:🟡|⏳)/iu.test(s)) {
+    return "pending";
+  }
+  if (/\b(COMPLETED|SELESAI|DONE|VERIFIED|PASSED)\b|🟢/iu.test(s)) {
+    return "completed";
+  }
+  return null;
 }
 
-function parseTaskFile(path, fileName, content, locksSet, folder) {
-  const matchId = fileName.match(/^([ABC]\d+)-task-(.+)\.md$/i);
-  if (!matchId) return null;
-  const id = matchId[1].toUpperCase();
-  const track = id[0];
-  const slugTitle = matchId[2].replace(/-/g, " ");
-  const titleMatch = content.match(/^#\s+(?:Task\s+[A-Z0-9]+[:\s-]*)?(.+)$/m);
-  const title = (titleMatch?.[1] ?? slugTitle).replace(/^[A-Z]\d+\s*[-:]\s*/i, "").trim();
-  const statusLine = content.match(/(?:\*\*Status\*\*|Status)\s*[:|]\s*(.+)/i)?.[1] ?? "";
-  let status = parseTaskStatus(statusLine || content.slice(0, 600));
-  if (locksSet.has(id)) status = "in_progress";
-  const assignee = content.match(/(?:\*\*Assignee\*\*|Assignee)\s*[:|]\s*([^\n|]+)/i)?.[1]?.trim() ?? (track === "A" ? "Frontend Architect" : track === "B" ? "Backend Engineer" : "Lead Verifier");
-  return { id, track, title, status, assignee, path, fileName, folder, locked: locksSet.has(id) };
+function isPureStatusCell(cell) {
+  const cleaned = String(cell ?? "")
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, "")
+    .replace(/[*`~_\[\]()]/g, "")
+    .trim();
+  if (!cleaned) return false;
+  return /^(?:all\s+tasks?\s+)?(?:completed|selesai|done|verified|passed|pending|in[\s_-]*progress|running|working|blocked|tertahan|interrupted|disconnected|terputus|putus|failed|fail|error|gagal|incomplete|partial|belum\s+selesai|not\s+completed|waiting|todo|open|queued|cancelled|canceled|aborted|stale|timeout)(?:\s*[:\/-]\s*.{0,32})?$/i.test(cleaned);
 }
 
-/** Scans docs/improvements/ (local OR remote!) in ONE fast bash call for real tasks, locks & git version. */
+function extractTrackerRowInfo(row) {
+  const cells = String(row ?? "")
+    .split("|")
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0 && !/^:?-{2,}:?$/.test(c));
+  if (cells.length === 0) return null;
+
+  // Task ID lives strictly in the first or second column (never match references inside description!)
+  let id = null;
+  let idIdx = -1;
+  for (let i = 0; i < Math.min(2, cells.length); i++) {
+    const m = cells[i].match(/^[*`\[\(\s]*([ABC]\d{1,3})\b/i);
+    if (m) {
+      id = m[1].toUpperCase();
+      idIdx = i;
+      break;
+    }
+  }
+  if (!id) return null;
+
+  // Status lives in its own cell (prefer pure status cell scanning right-to-left, never description prose!)
+  let status = null;
+  let statusIdx = -1;
+  for (let i = cells.length - 1; i > idIdx; i--) {
+    if (isPureStatusCell(cells[i])) {
+      const parsed = parseTaskStatus(cells[i]);
+      if (parsed) {
+        status = parsed;
+        statusIdx = i;
+        break;
+      }
+    }
+  }
+  if (!status && cells.length > idIdx + 1) {
+    // Fallback: inspect only the last cell (avoiding description cell) if it holds a status emoji
+    const last = cells[cells.length - 1];
+    if (/(?:🟢|🔵|🟡|⏳|⛔|❌|🔴|⚠️|🔌)/u.test(last)) {
+      status = parseTaskStatus(last);
+      statusIdx = cells.length - 1;
+    }
+  }
+
+  // Pick a concise title from the column right after ID (skipping pure track/status cells)
+  let title = "";
+  for (let i = idIdx + 1; i < cells.length; i++) {
+    if (i === statusIdx) continue;
+    const c = cells[i].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[*`]/g, "").trim();
+    if (!c || /^(track\s*)?[ABC]$/i.test(c) || isPureStatusCell(c)) continue;
+    title = c;
+    break;
+  }
+
+  return { id, status: status ?? "pending", title };
+}
+
+function normalizeClaimStatus(raw) {
+  const s = String(raw ?? "active").toLowerCase().trim();
+  if (s === "released" || s === "completed" || s === "done") return "released";
+  if (s === "blocked" || s === "failed" || s === "error") return "blocked";
+  if (s === "interrupted" || s === "disconnected" || s === "stale") return "interrupted";
+  return "active";
+}
+
+function taskKey(folder, id) {
+  return `${folder || "root"}::${String(id ?? "").toUpperCase()}`;
+}
+
+function isUnfinishedStatus(status) {
+  return String(status ?? "pending").toLowerCase() !== "completed";
+}
+
+function readLocalTasksCachePath(info) {
+  return `${imdoBase(info)}/tasks-cache.json`;
+}
+
+async function saveTasksCache(info, payload) {
+  if (checking()) return;
+  try {
+    const base = imdoBase(info);
+    await ensureDir(base);
+    const path = readLocalTasksCachePath(info);
+    const prev = await readTextFile(path).catch(() => null);
+    await writeTextFile(path, JSON.stringify(payload, null, 2) + "\n", prev ?? null);
+  } catch {
+    // ignore local cache write errors
+  }
+}
+
+async function loadTasksCache(info) {
+  const res = await readJsonSafe(readLocalTasksCachePath(info), null);
+  return res?.data && Array.isArray(res.data.tasks) ? res.data : null;
+}
+
+/** Scans ALL docs/improvements/*_improvements/ folders (local OR remote!) with offline cache fallback. */
 async function scanTasks(info) {
-  if (checking()) return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+  if (checking()) {
+    return { tasks: [], activeFolder: null, trackers: [], gitVersion: null, deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" }, scanOffline: false, scanError: null, lastScanAt: null };
+  }
   const targetDir = info.remote ? info.remoteFolder : info.dir;
-  if (!targetDir) return { tasks: [], activeFolder: null, trackers: [], gitVersion: null };
+  if (!targetDir) {
+    return { tasks: [], activeFolder: null, trackers: [], gitVersion: null, deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" }, scanOffline: false, scanError: null, lastScanAt: null };
+  }
 
   const script = `
+    set -u
     DIR="$1"
+    SEP="${SEP}"
+    if [ ! -d "$DIR" ]; then
+      echo "MISSING_DIR\${SEP}$DIR"
+      exit 2
+    fi
+    NOW=$(date +%s)
     GITV=""
     if [ -d "$DIR/.git" ]; then
       GITV=$(git -C "$DIR" describe --tags --abbrev=0 2>/dev/null || true)
@@ -384,72 +501,119 @@ async function scanTasks(info) {
     if [ -d "$DIR/.agent/skills/deploy-prod" ]; then HAS_PROD=1; PROD_HINT="/deploy-prod"
     elif [ -f "$DIR/deploy-prod.sh" ]; then HAS_PROD=1; PROD_HINT="./deploy-prod.sh"
     fi
-    echo "DEPLOY::$HAS_DEV||$DEV_HINT||$HAS_PROD||$PROD_HINT"
-    IMP=""
+    echo "DEPLOY\${SEP}\${HAS_DEV}\${SEP}\${DEV_HINT}\${SEP}\${HAS_PROD}\${SEP}\${PROD_HINT}"
+    echo "GITV\${SEP}\${GITV}"
     if [ -d "$DIR/docs/improvements" ]; then
-      IMP=$(ls -1d "$DIR/docs/improvements"/*_improvements 2>/dev/null | sort | tail -n 1 || true)
-    fi
-    echo "GITV::$GITV"
-    echo "IMP::$IMP"
-    if [ -n "$IMP" ] && [ -d "$IMP/tasks" ]; then
-      if [ -d "$IMP/tasks/.locks" ]; then
-        for l in "$IMP/tasks/.locks"/*.lock; do
-          [ -f "$l" ] && echo "LOCK::$(basename "$l" .lock)"
-        done
-      fi
-      for m in "$IMP/tasks"/00-master-tracker-*.md; do
-        [ -f "$m" ] || continue
-        echo "TRACKER::$m"
-        grep -iE '^\\s*\\|\\s*[^|]*\\b[ABC][0-9]+\\b' "$m" 2>/dev/null | while IFS= read -r row; do
-          printf 'MSTATUS::%s\\n' "$row"
-        done
-      done
-      for t in "$IMP/tasks"/[ABC][0-9]*-task-*.md; do
-        [ -f "$t" ] || continue
-        FN=$(basename "$t")
-        TITLE=$(head -n 15 "$t" | grep -m 1 '^#' | sed 's/^#\\+ *//' || true)
-        STATUS=$(grep -iE 'Status.*[:|]' "$t" 2>/dev/null | head -n 1 || true)
-        ASSIGNEE=$(head -n 30 "$t" | grep -iE 'Assignee.*[:|]' | head -n 1 || true)
-        printf 'TASK_ROW::%s||%s||%s||%s||%s\\n' "$t" "$FN" "$TITLE" "$STATUS" "$ASSIGNEE"
+      for IMP in $(ls -1d "$DIR/docs/improvements"/*_improvements 2>/dev/null | sort || true); do
+        [ -d "$IMP" ] || continue
+        FN_IMP=$(basename "$IMP")
+        echo "IMPDIR\${SEP}\${IMP}\${SEP}\${FN_IMP}"
+        if [ -d "$IMP/tasks" ]; then
+          if [ -d "$IMP/tasks/.locks" ]; then
+            for l in "$IMP/tasks/.locks"/*.lock; do
+              [ -f "$l" ] || continue
+              LID=$(basename "$l" .lock)
+              MTIME=$(stat -c %Y "$l" 2>/dev/null || stat -f %m "$l" 2>/dev/null || echo "$NOW")
+              AGE=$((NOW - MTIME))
+              META=$(head -n 1 "$l" 2>/dev/null | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" | cut -c1-120 || true)
+              printf 'LOCK%s%s%s%s%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$LID" "$SEP" "$AGE" "$SEP" "$META"
+            done
+          fi
+          for m in "$IMP/tasks"/00-master-tracker-*.md; do
+            [ -f "$m" ] || continue
+            printf 'TRACKER%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$m"
+            grep -E '^\\s*\\|' "$m" 2>/dev/null | while IFS= read -r row; do
+              CLEAN_ROW=$(printf '%s' "$row" | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g")
+              printf 'MSTATUS%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$CLEAN_ROW"
+            done
+          done
+          for t in "$IMP/tasks"/[ABC][0-9]*-*.md; do
+            [ -f "$t" ] || continue
+            FN=$(basename "$t")
+            case "$FN" in
+              00-master-tracker-*|.*) continue ;;
+            esac
+            TITLE=$(head -n 15 "$t" | grep -m 1 '^#' | sed 's/^#\\+ *//' | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
+            STATUS=$(head -n 45 "$t" | grep -iE '^\\s*(\\*\\*)?Status(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Status(\\*\\*)?\\s*\\|' 2>/dev/null | grep -viE 'sebelumnya|previous|transition|aturan|rule' | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
+            ASSIGNEE=$(head -n 45 "$t" | grep -iE '^\\s*(\\*\\*)?Assignee(\\*\\*)?\\s*[:|]|^\\s*\\|\\s*(\\*\\*)?Assignee(\\*\\*)?\\s*\\|' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" || true)
+            BLOCKER=$(head -n 65 "$t" | grep -iE '^\\s*(\\*\\*)?(Blocker|Tertahan|Alasan|Reason)(\\*\\*)?\\s*[:|]' 2>/dev/null | head -n 1 | tr '\\r\\n' ' ' | sed "s/\${SEP}/ /g" | cut -c1-160 || true)
+            printf 'TASK_ROW%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\\n' "$SEP" "$IMP" "$SEP" "$FN_IMP" "$SEP" "$t" "$SEP" "$FN" "$SEP" "$TITLE" "$SEP" "$STATUS" "$SEP" "$ASSIGNEE" "$SEP" "$BLOCKER"
+          done
+        fi
       done
     fi
   `;
   try {
     const res = await exec("bash", ["-c", script, "_", targetDir], {
       on: info.remote ? info.machine : null,
-      timeout: 12000,
+      timeout: 15000,
     });
+    if (typeof res.code === "number" && res.code !== 0) {
+      throw new Error((res.stderr || res.stdout || `Scan failed (${res.code})`).trim());
+    }
     const lines = (res.stdout ?? "").split("\n").filter(Boolean);
     let gitVersion = null;
     let activeFolder = null;
     let deployEnvs = { hasDev: false, devHint: "", hasProd: false, prodHint: "" };
-    const locks = new Set();
+    const impDirs = [];
+    const locks = new Map();
     const trackers = [];
-    const trackerStatuses = new Map();
-    const tasks = [];
+    const trackerEntries = new Map();
+    const fileTasks = [];
 
     for (const ln of lines) {
-      if (ln.startsWith("GITV::")) gitVersion = ln.slice(6).trim() || null;
-      else if (ln.startsWith("DEPLOY::")) {
-        const [hd, dh, hp, ph] = ln.slice(8).split("||");
-        deployEnvs = { hasDev: hd === "1", devHint: dh || "", hasProd: hp === "1", prodHint: ph || "" };
-      }
-      else if (ln.startsWith("IMP::")) activeFolder = ln.slice(5).trim() || null;
-      else if (ln.startsWith("LOCK::")) locks.add(ln.slice(6).trim().toUpperCase());
-      else if (ln.startsWith("TRACKER::")) trackers.push(ln.slice(9).trim());
-      else if (ln.startsWith("MSTATUS::")) {
-        const row = ln.slice(9);
-        const idM = row.match(/\b([ABC]\d{1,3})\b/i);
-        if (idM) {
-          const idKey = idM[1].toUpperCase();
-          if (/COMPLETED|SELESAI|DONE|🟢/i.test(row)) trackerStatuses.set(idKey, "completed");
-          else if (/IN[_\s-]*PROGRESS|🔵/i.test(row)) trackerStatuses.set(idKey, "in_progress");
-          else if (!trackerStatuses.has(idKey)) trackerStatuses.set(idKey, "pending");
+      const parts = ln.split(SEP);
+      const tag = parts[0];
+      if (tag === "GITV") {
+        gitVersion = (parts[1] ?? "").trim() || null;
+      } else if (tag === "DEPLOY") {
+        deployEnvs = {
+          hasDev: parts[1] === "1",
+          devHint: parts[2] || "",
+          hasProd: parts[3] === "1",
+          prodHint: parts[4] || "",
+        };
+      } else if (tag === "IMPDIR") {
+        const imp = (parts[1] ?? "").trim();
+        const folderName = (parts[2] ?? "").trim();
+        if (imp) {
+          impDirs.push({ imp, folderName });
+          activeFolder = imp;
         }
-      }
-      else if (ln.startsWith("TASK_ROW::")) {
-        const [path, fileName, rawTitle, rawStatus, rawAssignee] = ln.slice(10).split("||");
-        const matchId = (fileName ?? "").match(/^([ABC]\d+)-task-(.+)\.md$/i);
+      } else if (tag === "LOCK") {
+        const imp = (parts[1] ?? "").trim();
+        const id = (parts[2] ?? "").trim().toUpperCase();
+        const ageSec = parseInt(parts[3] ?? "0", 10) || 0;
+        const meta = (parts[4] ?? "").trim();
+        if (imp && id) {
+          locks.set(taskKey(imp, id), { imp, id, ageSec, meta, stale: ageSec > STALE_LOCK_SECONDS });
+        }
+      } else if (tag === "TRACKER") {
+        if (parts[2]) trackers.push(parts[2].trim());
+      } else if (tag === "MSTATUS") {
+        const imp = (parts[1] ?? "").trim();
+        const row = parts.slice(2).join(SEP);
+        const infoRow = extractTrackerRowInfo(row);
+        if (infoRow && imp) {
+          const k = taskKey(imp, infoRow.id);
+          const prev = trackerEntries.get(k);
+          // Never let a later "completed" row silently overwrite an unfinished row for the same ID in the same folder!
+          if (!prev || (prev.status === "completed" && infoRow.status !== "completed")) {
+            trackerEntries.set(k, { ...infoRow, imp });
+          } else if (!prev.title && infoRow.title) {
+            trackerEntries.set(k, { ...prev, title: infoRow.title });
+          }
+        }
+      } else if (tag === "TASK_ROW") {
+        const imp = (parts[1] ?? "").trim();
+        const folderName = (parts[2] ?? "").trim();
+        const path = (parts[3] ?? "").trim();
+        const fileName = (parts[4] ?? "").trim();
+        const rawTitle = parts[5] ?? "";
+        const rawStatus = parts[6] ?? "";
+        const rawAssignee = parts[7] ?? "";
+        const rawBlocker = parts[8] ?? "";
+        const matchId = fileName.match(/^([ABC]\d+)-(?:task-)?(.+)\.md$/i);
         if (!matchId) continue;
         const id = matchId[1].toUpperCase();
         const track = id[0];
@@ -458,26 +622,353 @@ async function scanTasks(info) {
           .replace(/^(?:Task\s+)?[ABC]\d+\s*[-:]\s*/i, "")
           .replace(/`/g, "")
           .trim();
-        let status = rawStatus ? parseTaskStatus(rawStatus) : (trackerStatuses.get(id) ?? "pending");
-        if (trackerStatuses.get(id) === "completed") status = "completed";
-        if (locks.has(id)) status = "in_progress";
-        const assigneeMatch = (rawAssignee ?? "").match(/(?:Assignee\**\s*[:|]\s*)(.+)/i);
+        const cleanStatusLine = rawStatus
+          .replace(/^\|?\s*\*{0,2}Status\*{0,2}\s*[:|]\s*/i, "")
+          .replace(/\|.*$/, "")
+          .trim();
+        const fileStatus = cleanStatusLine ? parseTaskStatus(cleanStatusLine) : null;
+        const trackerInfo = trackerEntries.get(taskKey(imp, id)) ?? null;
+        const trackerStatus = trackerInfo?.status ?? null;
+        const lockInfo = locks.get(taskKey(imp, id)) ?? null;
+
+        let status = fileStatus ?? trackerStatus ?? "pending";
+        let statusMismatch = false;
+        // Strict completion gate: if EITHER file OR tracker says NOT completed, NEVER treat as completed!
+        if (fileStatus && trackerStatus && fileStatus !== trackerStatus) {
+          if (fileStatus === "completed" || trackerStatus === "completed") {
+            statusMismatch = true;
+            status = fileStatus !== "completed" ? fileStatus : trackerStatus;
+          } else if (fileStatus === "blocked" || trackerStatus === "blocked") {
+            status = "blocked";
+          } else if (fileStatus === "interrupted" || trackerStatus === "interrupted") {
+            status = "interrupted";
+          } else if (fileStatus === "in_progress" || trackerStatus === "in_progress") {
+            status = "in_progress";
+          }
+        }
+
+        const blockerClean = rawBlocker
+          .replace(/^\|?\s*\*{0,2}(?:Blocker|Tertahan|Alasan|Reason)\*{0,2}\s*[:|]\s*/i, "")
+          .replace(/\|.*$/, "")
+          .replace(/\*+/g, "")
+          .trim();
+
+        let blockerReason = blockerClean || "";
+        if (statusMismatch && !blockerReason) {
+          blockerReason = `Status beda antara file (${fileStatus}) dan tracker (${trackerStatus})`;
+        }
+
+        if (lockInfo) {
+          if (lockInfo.stale) {
+            if (status !== "blocked") status = "interrupted";
+            if (!blockerReason) {
+              const mins = Math.round(lockInfo.ageSec / 60);
+              blockerReason = `Lock stale (${mins}m) — kemungkinan koneksi terputus / crash`;
+            }
+          } else if (status !== "blocked") {
+            status = "in_progress";
+          }
+        }
+
+        const assigneeMatch = rawAssignee.match(/(?:Assignee\**\s*[:|]\s*)(.+)/i);
         const assignee = assigneeMatch?.[1]?.replace(/\|.*$/, "").replace(/\*+/g, "").trim()
           || (track === "A" ? "Frontend Architect" : track === "B" ? "Backend Engineer" : "Lead Verifier");
-        tasks.push({ id, track, title, status, assignee, path, fileName, folder: activeFolder, locked: locks.has(id) });
+
+        fileTasks.push({
+          key: taskKey(folderName, id),
+          id,
+          track,
+          title,
+          status,
+          assignee,
+          path,
+          fileName,
+          folder: imp,
+          folderName,
+          olderFolder: false,
+          locked: Boolean(lockInfo),
+          staleLock: Boolean(lockInfo?.stale),
+          lockAgeSec: lockInfo?.ageSec ?? 0,
+          statusMismatch,
+          blockerReason: blockerReason || null,
+          synthetic: false,
+          source: "file",
+        });
       }
     }
 
+    const seenKeys = new Set(fileTasks.map((t) => taskKey(t.folder, t.id)));
+    const folderNameByImp = new Map(impDirs.map((d) => [d.imp, d.folderName]));
+
+    // Synthesize tasks that appear in Master Tracker without a matching .md file!
+    for (const [k, te] of trackerEntries.entries()) {
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      const folderName = folderNameByImp.get(te.imp) ?? te.imp.split("/").pop() ?? "tracker";
+      const lockInfo = locks.get(k) ?? null;
+      let status = te.status ?? "pending";
+      let blockerReason = "Hanya ada di Master Tracker (file task tidak ditemukan)";
+      if (lockInfo?.stale) {
+        status = status === "blocked" ? "blocked" : "interrupted";
+        blockerReason = `Lock stale (${Math.round(lockInfo.ageSec / 60)}m) · file task tidak ditemukan`;
+      } else if (lockInfo && status !== "blocked") {
+        status = "in_progress";
+      }
+      fileTasks.push({
+        key: taskKey(folderName, te.id),
+        id: te.id,
+        track: te.id[0],
+        title: te.title || `${te.id} (from tracker)`,
+        status,
+        assignee: te.id[0] === "A" ? "Frontend Architect" : te.id[0] === "B" ? "Backend Engineer" : "Lead Verifier",
+        path: `${te.imp}/tasks`,
+        fileName: "",
+        folder: te.imp,
+        folderName,
+        olderFolder: false,
+        locked: Boolean(lockInfo),
+        staleLock: Boolean(lockInfo?.stale),
+        lockAgeSec: lockInfo?.ageSec ?? 0,
+        statusMismatch: false,
+        blockerReason: isUnfinishedStatus(status) ? blockerReason : null,
+        synthetic: true,
+        source: "tracker",
+      });
+    }
+
+    // Synthesize orphan locks (lockfile exists without matching task file or tracker row!)
+    for (const [k, lk] of locks.entries()) {
+      if (seenKeys.has(k)) continue;
+      seenKeys.add(k);
+      const folderName = folderNameByImp.get(lk.imp) ?? lk.imp.split("/").pop() ?? "lock";
+      const track = /^[ABC]\d+$/i.test(lk.id) ? lk.id[0].toUpperCase() : "C";
+      fileTasks.push({
+        key: taskKey(folderName, lk.id),
+        id: lk.id,
+        track,
+        title: `Orphan lock ${lk.id}${lk.meta ? ` · ${lk.meta.slice(0, 60)}` : ""}`,
+        status: lk.stale ? "interrupted" : "in_progress",
+        assignee: "Worker",
+        path: `${lk.imp}/tasks/.locks/${lk.id}.lock`,
+        fileName: `${lk.id}.lock`,
+        folder: lk.imp,
+        folderName,
+        olderFolder: false,
+        locked: true,
+        staleLock: lk.stale,
+        lockAgeSec: lk.ageSec,
+        statusMismatch: false,
+        blockerReason: lk.stale
+          ? `Lock stale (${Math.round(lk.ageSec / 60)}m) tanpa file task — cek & selesaikan dulu`
+          : "Lock aktif tanpa file task — belum terverifikasi selesai",
+        synthetic: true,
+        source: "lock",
+      });
+    }
+
+    // Keep ALL tasks from latest folder + ALL UNFINISHED tasks from older folders!
+    const tasks = fileTasks
+      .map((tk) => ({ ...tk, olderFolder: Boolean(activeFolder && tk.folder && tk.folder !== activeFolder) }))
+      .filter((tk) => !tk.olderFolder || isUnfinishedStatus(tk.status));
+
     tasks.sort((a, b) => {
+      if (a.olderFolder !== b.olderFolder) return a.olderFolder ? -1 : 1;
       if (a.track !== b.track) return a.track.localeCompare(b.track);
       const na = parseInt(a.id.slice(1), 10) || 0;
       const nb = parseInt(b.id.slice(1), 10) || 0;
       return na - nb;
     });
-    return { tasks, activeFolder, trackers, gitVersion, deployEnvs };
-  } catch {
-    return { tasks: [], activeFolder: null, trackers: [], gitVersion: null, deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" } };
+
+    const lastScanAt = new Date().toISOString();
+    const result = {
+      tasks,
+      activeFolder,
+      trackers,
+      gitVersion,
+      deployEnvs,
+      scanOffline: false,
+      scanError: null,
+      lastScanAt,
+    };
+    await saveTasksCache(info, result);
+    return result;
+  } catch (err) {
+    const cached = await loadTasksCache(info);
+    const msg = String(err?.message ?? err ?? "Connection lost").slice(0, 140);
+    if (cached) {
+      return {
+        tasks: cached.tasks ?? [],
+        activeFolder: cached.activeFolder ?? null,
+        trackers: cached.trackers ?? [],
+        gitVersion: cached.gitVersion ?? null,
+        deployEnvs: cached.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
+        scanOffline: true,
+        scanError: msg,
+        lastScanAt: cached.lastScanAt ?? null,
+      };
+    }
+    return {
+      tasks: [],
+      activeFolder: null,
+      trackers: [],
+      gitVersion: null,
+      deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
+      scanOffline: true,
+      scanError: msg,
+      lastScanAt: null,
+    };
   }
+}
+
+/** Ensures unreleased claims, non-idle worker assignments, and open conflicts stay visible in Tasks! */
+function reconcileTasksWithState(scannedTasks = [], claims = [], workers = [], conflicts = []) {
+  const tasks = scannedTasks.map((t) => ({ ...t }));
+
+  // 1. Unreleased claims MUST keep tasks open (or synthesize visible cards if missing / ad-hoc fix)
+  for (const cl of claims) {
+    if (!cl || typeof cl !== "object") continue;
+    const cStatus = normalizeClaimStatus(cl.status);
+    if (cStatus === "released") continue;
+    const cid = String(cl.task_id ?? cl.id ?? "").trim().toUpperCase();
+    if (!cid) continue;
+
+    const targetStatus = cStatus === "blocked" ? "blocked" : cStatus === "interrupted" ? "interrupted" : "in_progress";
+    const files = Array.isArray(cl.files) ? cl.files.filter(Boolean) : [];
+    const defaultReason = cStatus === "blocked"
+      ? `Claim blocked oleh ${cl.worker || "worker"}`
+      : cStatus === "interrupted"
+        ? `Claim terputus/stale oleh ${cl.worker || "worker"}`
+        : `Claim aktif belum dilepas oleh ${cl.worker || "worker"}`;
+    const reason = String(cl.blocker_reason ?? cl.reason ?? defaultReason);
+
+    const matches = tasks.filter((t) => t.id.toUpperCase() === cid);
+    if (matches.length > 0) {
+      // Prefer an unfinished match; otherwise reopen the latest match so it cannot vanish as "completed"
+      const target = matches.find((t) => isUnfinishedStatus(t.status)) ?? matches[matches.length - 1];
+      target.unreleasedClaim = true;
+      target.claimWorker = cl.worker || target.assignee;
+      if (files.length > 0) target.claimFiles = files;
+      if (target.status === "completed") {
+        target.status = targetStatus;
+        target.statusMismatch = true;
+        target.blockerReason = target.blockerReason || `${reason} (claim belum dilepas padahal task ditandai completed)`;
+      } else if (targetStatus === "blocked" || (targetStatus === "interrupted" && target.status !== "blocked")) {
+        target.status = targetStatus;
+        target.blockerReason = target.blockerReason || reason;
+      } else if (target.status === "pending") {
+        target.status = "in_progress";
+        target.blockerReason = target.blockerReason || reason;
+      }
+    } else {
+      const track = /^[ABC]\d+$/i.test(cid) ? cid[0].toUpperCase() : (["A", "B", "C"].includes(String(cl.track ?? "").toUpperCase()) ? String(cl.track).toUpperCase() : "C");
+      const firstFile = files[0] ? String(files[0]).split("/").pop() : "";
+      const title = String(cl.title || cl.summary || (firstFile ? `Unfinished fix: ${firstFile}` : `Active claim ${cid}`)).trim();
+      tasks.push({
+        key: taskKey("claim", cid),
+        id: cid,
+        track,
+        title,
+        status: targetStatus,
+        assignee: cl.worker || "Worker",
+        path: files[0] || "",
+        fileName: "",
+        folder: null,
+        folderName: "claim",
+        olderFolder: false,
+        locked: false,
+        staleLock: cStatus === "interrupted",
+        lockAgeSec: 0,
+        statusMismatch: false,
+        unreleasedClaim: true,
+        claimWorker: cl.worker || null,
+        claimFiles: files,
+        blockerReason: reason,
+        synthetic: true,
+        source: "claim",
+      });
+    }
+  }
+
+  // 2. Non-idle workers holding current_task keep it visible & non-completed
+  for (const w of workers) {
+    if (!w || !w.current_task) continue;
+    const ws = String(w.status ?? "idle").toLowerCase();
+    if (ws === "idle" || ws === "done" || ws === "completed") continue;
+    const tid = String(w.current_task).trim().toUpperCase();
+    const mapped = ws === "blocked" || ws === "error" || ws === "failed"
+      ? "blocked"
+      : ws === "interrupted" || ws === "disconnected"
+        ? "interrupted"
+        : "in_progress";
+    const match = tasks.find((t) => t.id.toUpperCase() === tid && isUnfinishedStatus(t.status))
+      ?? tasks.find((t) => t.id.toUpperCase() === tid);
+    if (match) {
+      if (match.status === "completed") {
+        match.status = mapped;
+        match.statusMismatch = true;
+        match.blockerReason = match.blockerReason || `${w.name} masih tercatat memegang task ini (${ws})`;
+      } else if (mapped === "blocked" && match.status !== "blocked") {
+        match.status = "blocked";
+        match.blockerReason = match.blockerReason || w.current_title || `${w.name} blocked`;
+      }
+    } else if (/^[A-Z][A-Z0-9_-]*$/i.test(tid)) {
+      const track = /^[ABC]\d+$/i.test(tid) ? tid[0].toUpperCase() : (["A", "B", "C"].includes(String(w.track ?? "").toUpperCase()) ? String(w.track).toUpperCase() : "C");
+      tasks.push({
+        key: taskKey("worker", `${w.id}-${tid}`),
+        id: tid,
+        track,
+        title: w.current_title || `Assigned to ${w.name}`,
+        status: mapped,
+        assignee: w.name,
+        path: "",
+        fileName: "",
+        folder: null,
+        folderName: "worker",
+        olderFolder: false,
+        locked: false,
+        staleLock: false,
+        lockAgeSec: 0,
+        statusMismatch: false,
+        unreleasedClaim: false,
+        blockerReason: w.current_title || `${w.name} berstatus ${ws}`,
+        synthetic: true,
+        source: "worker",
+      });
+    }
+  }
+
+  // 3. Open conflicts referencing task IDs prevent premature "completed"
+  for (const cf of conflicts) {
+    if (!cf || cf.status !== "open") continue;
+    const cfTasks = Array.isArray(cf.tasks) ? cf.tasks : [];
+    for (const rawId of cfTasks) {
+      const cid = String(rawId ?? "").trim().toUpperCase();
+      if (!cid) continue;
+      const match = tasks.find((t) => t.id.toUpperCase() === cid);
+      if (match) {
+        match.openConflict = true;
+        if (match.status === "completed") {
+          match.status = "blocked";
+          match.statusMismatch = true;
+        }
+        if (!match.blockerReason) {
+          match.blockerReason = cf.summary || `Konflik terbuka: ${cf.target}`;
+        }
+      }
+    }
+  }
+
+  tasks.sort((a, b) => {
+    const rank = (s) => (s === "blocked" ? 0 : s === "interrupted" ? 1 : s === "in_progress" ? 2 : s === "pending" ? 3 : 4);
+    if (a.olderFolder !== b.olderFolder) return a.olderFolder ? -1 : 1;
+    if (a.track !== b.track) return a.track.localeCompare(b.track);
+    if (rank(a.status) !== rank(b.status)) return rank(a.status) - rank(b.status);
+    const na = parseInt(a.id.slice(1), 10) || 0;
+    const nb = parseInt(b.id.slice(1), 10) || 0;
+    return na - nb;
+  });
+
+  return tasks;
 }
 
 /** Detects overlapping file claims or duplicate task assignments between active workers. */
@@ -562,6 +1053,8 @@ export async function loadSnapshot() {
     ...storedConflicts,
     ...autoOverlaps.filter((a) => !mergedConflictIds.has(a.id)),
   ];
+  const tasks = reconcileTasksWithState(scanned.tasks ?? [], claims, rawWorkers, conflicts);
+  const unreleasedClaims = claims.filter((c) => c && normalizeClaimStatus(c.status) !== "released");
   const state = { ...defaultState(), ...(stateRes.data ?? {}) };
   if (scanned.gitVersion) state.current_version = scanned.gitVersion;
 
@@ -572,12 +1065,16 @@ export async function loadSnapshot() {
     discussions,
     workers: rawWorkers,
     claims,
+    unreleasedClaims,
     conflicts,
     state,
-    tasks: scanned.tasks,
+    tasks,
     activeFolder: scanned.activeFolder,
     trackers: scanned.trackers,
     deployEnvs: scanned.deployEnvs ?? { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
+    scanOffline: Boolean(scanned.scanOffline),
+    scanError: scanned.scanError ?? null,
+    lastScanAt: scanned.lastScanAt ?? null,
     loadedAt: Date.now(),
   };
 }
@@ -621,22 +1118,31 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       : null;
 
     const assignedTask =
-      (w.current_task ? tasks.find((tk) => tk.id === w.current_task && !claimedTaskIds.has(tk.id)) : null) ??
+      (w.current_task ? tasks.find((tk) => tk.id === w.current_task && !claimedTaskIds.has(tk.key || tk.id)) : null) ??
       (w.track && ["A", "B", "C"].includes(w.track)
-        ? tasks.find((tk) => tk.track === w.track && tk.status === "in_progress" && !claimedTaskIds.has(tk.id))
+        ? tasks.find((tk) => tk.track === w.track && (tk.status === "in_progress" || tk.status === "interrupted") && !claimedTaskIds.has(tk.key || tk.id))
         : null);
-    if (assignedTask) claimedTaskIds.add(assignedTask.id);
+    if (assignedTask) claimedTaskIds.add(assignedTask.key || assignedTask.id);
 
     let status = w.status ?? "idle";
     let terminal = w.terminal ?? null;
     let pane = null;
     let liveTitle = w.current_title ?? null;
+    let liveWorkingUntracked = false;
 
     if (matchedAgent) {
       matchedTerminals.add(matchedAgent.address);
-      status = matchedAgent.status ?? "idle";
+      const agentStatus = matchedAgent.status ?? "idle";
+      status = agentStatus;
       terminal = matchedAgent.address;
       pane = matchedAgent.pane;
+      const isAgentWorking = agentStatus === "working" || agentStatus === "in_progress" || agentStatus === "running";
+      if (!isAgentWorking && (String(w.status ?? "").toLowerCase() === "blocked" || (w.current_task && assignedTask?.status === "blocked"))) {
+        status = "blocked";
+      }
+      if (isAgentWorking && (!assignedTask || (assignedTask.status !== "in_progress" && !assignedTask.unreleasedClaim))) {
+        liveWorkingUntracked = true;
+      }
       liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedAgent.title || w.current_title || matchedAgent.program?.name || "Active session");
     } else if (matchedTerm) {
       matchedTerminals.add(matchedTerm.address);
@@ -646,7 +1152,7 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       pane = p?.pane ?? null;
       liveTitle = assignedTask ? `${assignedTask.id} · ${assignedTask.title}` : (matchedTerm.title || w.current_title || "Active terminal");
     } else if (assignedTask) {
-      status = assignedTask.status === "in_progress" ? "working" : status;
+      status = assignedTask.status === "in_progress" ? "working" : (assignedTask.status === "blocked" || assignedTask.status === "interrupted" ? "blocked" : status);
       liveTitle = `${assignedTask.id} · ${assignedTask.title}`;
     } else {
       terminal = null;
@@ -659,6 +1165,7 @@ export function mergeLiveWorkers(configuredWorkers = [], tasks = []) {
       pane,
       machine: activeMachine,
       liveTitle,
+      liveWorkingUntracked,
       app: matchedAgent?.program?.name ?? matchedAgent?.app ?? "agy",
       focused: Boolean(matchedAgent?.focused),
       pinned: Boolean(matchedAgent?.pinned),
@@ -711,9 +1218,10 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
   const tB = tasks.filter((t) => t.track === "B");
   const tC = tasks.filter((t) => t.track === "C");
   const trackStatus = (list, fallback) => {
-    if (list.length === 0) return fallback ?? "idle";
+    if (list.length === 0) return snapshot?.scanOffline ? "blocked" : (fallback ?? "idle");
+    if (list.some((x) => x.status === "blocked" || x.status === "interrupted")) return "blocked";
     if (list.some((x) => x.status === "in_progress")) return "working";
-    if (list.every((x) => x.status === "completed")) return "done";
+    if (list.every((x) => x.status === "completed")) return snapshot?.scanOffline ? "blocked" : "done";
     return "pending";
   };
 
@@ -730,7 +1238,8 @@ export function computePipelineNodes(snapshot, mergedWorkers) {
   const anyWorking = (list) => list.some((w) => w.status === "working" || w.status === "in_progress");
   const primaryOf = (list) => list.find((w) => w.status === "working") ?? list[0] ?? null;
 
-  const allDone = tasks.length > 0 && tasks.every((t) => t.status === "completed");
+  const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
+  const allDone = !snapshot?.scanOffline && tasks.length > 0 && tasks.every((t) => t.status === "completed") && unreleasedClaims.length === 0;
 
   return [
     {

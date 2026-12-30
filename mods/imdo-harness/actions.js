@@ -1,4 +1,4 @@
-import { run, hc, exec, notify, shared, setShared, agents, spaces } from "herdr";
+import { run, hc, exec, notify, shared, setShared, agents, spaces, openOverlay } from "herdr";
 import { writeImdoJson, bumpRev, setPendingOption, clearPendingOptionsFor, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
 import { resolveModelForTrack, shortModelLabel, getQuota, refreshQuota, refreshModels } from "./quota.js";
 import { formatResetCountdown } from "./ui.js";
@@ -7,6 +7,7 @@ export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
 export const RETRY_QUEUE_KEY = "imdo.retryQueue";
 export const NOTE_DRAFT_KEY = "imdo.noteDraft";
 export const ACCOUNT_CMD_KEY = "imdo.accountCmd";
+export const DEPLOY_CMD_KEY = "imdo.deployCmd";
 export const DEPLOY_CFG_KEY = "imdo.deployCfg";
 
 function deployCfgKeyFor(snapshot) {
@@ -57,6 +58,44 @@ export function updateDeployCfg(snapshot, patch) {
 /** Sends an account action to the persistent Dashboard view so closing the dialog never cancels async tasks! */
 export function queueAccountCmd(spec) {
   setShared(ACCOUNT_CMD_KEY, { ...spec, id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}` });
+}
+
+/** Sends a confirmed deploy action to the persistent Dashboard view so closing the dialog never cancels async tasks! */
+export function queueDeployCmd(spec) {
+  setShared(DEPLOY_CMD_KEY, { ...spec, id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}` });
+}
+
+/** Opens the mandatory 2-step double-confirm popup before ANY deployer action (prepare / minor / major / deploy). */
+export function requestDeployConfirm(mode, snapshot, envOverride = null) {
+  const envCfg = resolveDeployEnvs(snapshot);
+  const targetEnv = envOverride ?? envCfg.selectedEnv ?? "none";
+  const tasks = snapshot?.tasks ?? [];
+  const pendingTasks = tasks.filter((t) => t.status !== "completed");
+  const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
+  const deployCmd = targetEnv === "dev" ? envCfg.devCmd : targetEnv === "prod" ? envCfg.prodCmd : null;
+  openOverlay({
+    mod: "imdo-harness",
+    kind: "dialog",
+    modal: true,
+    width: 480,
+    height: 410,
+    props: {
+      role: "dialog",
+      kind: "confirm_deploy",
+      mode,
+      targetEnv,
+      deployCmd,
+      machine: snapshot?.info?.machine ?? null,
+      projectName: snapshot?.info?.projectName ?? "workspace",
+      currentVersion: snapshot?.state?.current_version ?? "v0.1.0",
+      totalTasks: tasks.length,
+      pendingCount: pendingTasks.length,
+      pendingIds: pendingTasks.slice(0, 8).map((t) => t.id),
+      unreleasedClaimsCount: unreleasedClaims.length,
+      scanOffline: Boolean(snapshot?.scanOffline),
+      scanError: snapshot?.scanError ?? null,
+    },
+  });
 }
 
 export function getNoteDraft() {
@@ -601,14 +640,15 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
     }
   }
 
-  // Pre-dispatch collision guard: refuse duplicate assignment or active claim collision.
+  // Pre-dispatch collision guard: refuse duplicate assignment or active claim collision (stale >30m locks can be explicitly resumed!).
   const holder = (snapshot.workers ?? []).find(
     (w) => w.id !== worker.id && w.current_task === task.id && w.status !== "idle" && w.status !== "done"
   );
   const claimHolder = (snapshot.claims ?? []).find(
     (c) => c.status !== "released" && c.worker !== worker.name && c.task_id === task.id
   );
-  if (holder || claimHolder || task.locked) {
+  const activeFreshLock = Boolean(task.locked && !task.staleLock);
+  if (holder || claimHolder || activeFreshLock) {
     const otherName = holder?.name ?? claimHolder?.worker ?? "another worker";
     await recordConflict(
       {
@@ -627,7 +667,12 @@ export async function sendTaskToWorker(worker, task, snapshot, opts = {}) {
     return false;
   }
 
-  const prompt = `/do ${task.id} — Worker: ${worker.name} (${worker.label}). Read ${task.path} and execute strictly within Track ${task.track} boundaries. Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user.`;
+  const isRecovery = Boolean(task.staleLock || task.status === "interrupted" || task.status === "blocked" || task.unreleasedClaim);
+  const recoveryClause = isRecovery
+    ? ` [RECOVERY/RESUME: Task sebelumnya belum selesai (${task.blockerReason || task.status}). Periksa git status/diff, selesaikan blocker/sisa perubahan, dan JANGAN tandai COMPLETED sebelum verifikasi lulus penuh!]`
+    : "";
+  const taskPathHint = task.path ? `Read ${task.path} and ` : "";
+  const prompt = `/do ${task.id} — Worker: ${worker.name} (${worker.label}). ${taskPathHint}execute strictly within Track ${task.track} boundaries.${recoveryClause} Sebelum edit file, klaim path di .imdo/claims.json; jika ada overlap dengan worker lain, BERHENTI, catat ke .imdo/conflicts.json, dan lapor ke user. HANYA tandai COMPLETED dan lepas lock/claim setelah seluruh kriteria & verifikasi benar-benar lulus.`;
   // Persist worker assignment + claim stub
   const workers = (snapshot.workers ?? []).map((w) =>
     w.id === worker.id
@@ -667,9 +712,10 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
   const awaitingUser = (snapshot.discussions ?? []).filter((d) => (d.questions ?? []).some((q) => !q.selected));
   const rawNotes = (snapshot.notes ?? []).filter((n) => n.status === "raw");
 
-  // Auto-assign ONLY runs ready executable tasks (never items waiting for user answers in /discuss!).
+  // Auto-assign ONLY runs ready executable tasks (never items waiting for user answers, blocked, stale, or synthetic claims!).
+  const blockedOrStale = (snapshot.tasks ?? []).filter((t) => t.status === "blocked" || t.status === "interrupted" || t.staleLock);
   const pending = (snapshot.tasks ?? []).filter((t) => {
-    if (t.status !== "pending" || t.locked) return false;
+    if (t.status !== "pending" || (t.locked && !t.staleLock) || t.synthetic) return false;
     // Skip Track C until all Track A & B tasks of the same run are completed!
     if (t.track === "C") {
       const abOpen = (snapshot.tasks ?? []).some((x) => (x.track === "A" || x.track === "B") && x.status !== "completed");
@@ -680,12 +726,16 @@ export async function autoDispatchTasks(snapshot, mergedWorkers) {
 
   if (pending.length === 0) {
     const waitingMsg =
-      awaitingUser.length > 0
-        ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
-        : rawNotes.length > 0
-          ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
-          : "Tidak ada task pending siap jalan.";
-    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: "info", timeout: 4000 });
+      snapshot?.scanOffline
+        ? "Koneksi ke project terputus — tidak auto-assign dari cache offline."
+        : blockedOrStale.length > 0
+          ? `${blockedOrStale.length} task masih BLOCKED/TERPUTUS (${blockedOrStale.slice(0, 3).map((x) => x.id).join(", ")}) — cek & resume di Kanban.`
+          : awaitingUser.length > 0
+            ? `${awaitingUser.length} diskusi masih menunggu pilihanmu di tab NOTES (tidak di-auto-assign).`
+            : rawNotes.length > 0
+              ? `${rawNotes.length} catatan mentah perlu /discuss dulu sebelum jadi task.`
+              : "Tidak ada task pending siap jalan.";
+    notify({ title: "Auto-assign dilewati", body: waitingMsg, level: blockedOrStale.length > 0 || snapshot?.scanOffline ? "warning" : "info", timeout: 4500 });
     return 0;
   }
 
@@ -992,8 +1042,15 @@ export async function triggerDeploy(mode, snapshot, mergedWorkers, envOverride =
         ? "Karena target DEV dengan bump, gunakan prerelease/suffix `-dev` (contoh `v2.4-dev`) atau koordinasikan agar tidak bentrok dengan tag rilis PROD."
         : "Gunakan tag versi resmi (`vX.Y` / `vX.Y.Z`) untuk rilis PROD.";
 
+  const unfinished = (snapshot?.tasks ?? []).filter((t) => t.status !== "completed");
+  const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
+  const guardNote = snapshot?.scanOffline
+    ? " PERINGATAN: Status task sedang offline/stale — WAJIB scan ulang seluruh folder docs/improvements/*_improvements/, .locks/, dan .imdo/claims.json sebelum rilis!"
+    : unfinished.length > 0 || unreleasedClaims.length > 0
+      ? ` PERINGATAN: Masih ada ${unfinished.length} task belum selesai dan ${unreleasedClaims.length} claim aktif — DILARANG menghapus/merilis topik yang belum 100% COMPLETED dan terverifikasi!`
+      : "";
   const label = targetEnv === "none" ? mode.toUpperCase() : `${targetEnv.toUpperCase()}·${mode.toUpperCase()}`;
-  const prompt = `${releaseCmd} [TARGET: ${targetEnv.toUpperCase()}] — Worker: ${deployer.name} (Deployer). ${versionPolicy} ${deployStep} Lakukan pre-flight check, tulis CHANGELOG.md dengan bahasa umum non-teknis (DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS & .imdo/notes.json aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
+  const prompt = `${releaseCmd} [TARGET: ${targetEnv.toUpperCase()}] — Worker: ${deployer.name} (Deployer). ${versionPolicy} ${deployStep}${guardNote} Lakukan pre-flight check lintas SEMUA folder docs/improvements/*_improvements/, tulis CHANGELOG.md dengan bahasa umum non-teknis (DILARANG mencantumkan path/nama file, fungsi, atau ID task), HANYA hapus PRD/tracker/sub-task dari topik yang 100% COMPLETED tanpa lock/claim tersisa (WAJIB PERTAHANKAN semua task PENDING/IN PROGRESS/BLOCKED/INTERRUPTED & .imdo/notes.json aktif), lalu sinkronkan versi & releases ke .imdo/state.json.`;
 
   await spawnWorkerSession(deployer, prompt, snapshot, {
     scope: "deploy",

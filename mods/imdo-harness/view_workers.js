@@ -88,7 +88,16 @@ function renderWorkerCard(w, t, snapshot) {
             .truncate()
             .child(w.liveTitle || "Ready for assignment...")
         )
-        .child(neoBadge(trackLabel, t.raised ?? "#212536", t.muted, { border: t.border, px: 5, h: 16, size: 8 }))
+        .child(
+          h_flex()
+            .gap(4)
+            .flex_none()
+            .items_center()
+            .when(Boolean(w.liveWorkingUntracked), (el) =>
+              el.child(neoBadge("UNTRACKED", t.blocked, "#0b0c12", { px: 4, h: 16, size: 7.5 }))
+            )
+            .child(neoBadge(trackLabel, t.raised ?? "#212536", t.muted, { border: t.border, px: 5, h: 16, size: 8 }))
+        )
     )
     .when(Boolean(w.terminal), (el) =>
       el.child(

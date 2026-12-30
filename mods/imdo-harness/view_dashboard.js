@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { openOverlay } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, neoBar, statusMeta, formatResetCountdown, quotaColor, shortTime } from "./ui.js";
 import { getQuota, refreshQuota, getModelConfig, shortModelLabel } from "./quota.js";
-import { autoDispatchTasks, sendTaskToWorker, switchCenterView, triggerDeploy, resolveDeployEnvs, updateDeployCfg, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
+import { autoDispatchTasks, sendTaskToWorker, switchCenterView, requestDeployConfirm, resolveDeployEnvs, updateDeployCfg, focusWorkerTerminal, discussConflict, resolveConflict, triggerDiscussForNote, RUN_MODE_KEY, getRunMode, getRetryQueue, retryQueuedTasks, clearRetryQueue } from "./actions.js";
 import { setShared } from "herdr";
 
 export function renderDashboard(view, t) {
@@ -21,7 +21,9 @@ export function renderDashboard(view, t) {
   const buckets = q.buckets ?? [];
   const configuredCount = (snapshot?.workers ?? []).length;
   const curVersion = snapshot?.state?.current_version ?? "v0.1.0";
-  const allTasksDone = tasks.length > 0 && pendingTasks.length === 0;
+  const unreleasedClaims = snapshot?.unreleasedClaims ?? [];
+  const scanOffline = Boolean(snapshot?.scanOffline);
+  const allTasksDone = !scanOffline && tasks.length > 0 && pendingTasks.length === 0 && unreleasedClaims.length === 0;
 
   return v_flex()
     .size_full()
@@ -526,12 +528,30 @@ export function renderDashboard(view, t) {
                   .child(neoBar(pct, t.done, t, 7))
               );
             })
-            .when(pendingTasks.length === 0, (el) =>
+            .when(scanOffline, (el) =>
+              el.child(
+                div()
+                  .px(7)
+                  .py(4)
+                  .rounded(7)
+                  .bg("#33141c")
+                  .border_1()
+                  .border_color(t.unknown)
+                  .text_size(9.5)
+                  .text_color(t.unknown)
+                  .child("OFFLINE CACHE: Koneksi terputus — daftar task dipertahankan dari cache.")
+              )
+            )
+            .when(pendingTasks.length === 0 && !scanOffline, (el) =>
               el.child(div().text_size(10.5).text_color(t.dim).child("No active tasks in docs/improvements/. Run /improvements after choosing options."))
             )
+            .when(pendingTasks.length === 0 && scanOffline, (el) =>
+              el.child(div().text_size(10.5).text_color(t.unknown).child("Tidak bisa memastikan task kosong saat koneksi terputus."))
+            )
             .children(
-              pendingTasks.slice(0, 5).map((tk) => {
+              pendingTasks.slice(0, 6).map((tk) => {
                 const sm = statusMeta(tk.status, t);
+                const uid = String(tk.key || tk.id).replace(/[^a-zA-Z0-9_-]/g, "_");
                 const worker =
                   merged.find((w) => !w.unmanaged && w.track === tk.track && w.status === "idle") ??
                   merged.find((w) => !w.unmanaged && w.track === tk.track) ??
@@ -542,7 +562,7 @@ export function renderDashboard(view, t) {
                   .rounded(8)
                   .bg(t.canvas)
                   .border_1()
-                  .border_color(t.border)
+                  .border_color(tk.status === "blocked" ? t.blocked : tk.status === "interrupted" ? t.unknown : t.border)
                   .items_center()
                   .justify_between()
                   .gap(6)
@@ -553,15 +573,23 @@ export function renderDashboard(view, t) {
                       .min_w_0()
                       .flex_1()
                       .child(neoBadge(tk.id, sm.color, sm.ink, { h: 16, px: 4, size: 8.5 }))
-                      .child(div().text_size(10.5).text_color(t.foreground).truncate().child(tk.title))
+                      .child(
+                        v_flex()
+                          .min_w_0()
+                          .flex_1()
+                          .child(div().text_size(10.5).text_color(t.foreground).truncate().child(tk.title))
+                          .when(Boolean(tk.blockerReason), (b) =>
+                            b.child(div().text_size(8.5).text_color(tk.status === "interrupted" ? t.unknown : t.blocked).truncate().child(tk.blockerReason))
+                          )
+                      )
                   )
                   .child(
-                    neoButton(`dash-run-${tk.id}`, "", t, {
+                    neoButton(`dash-run-${uid}`, "", t, {
                       icon: "play",
                       iconSize: 10,
                       h: 22,
                       px: 6,
-                      tooltip: worker ? `Assign to ${worker.name}` : "Run task",
+                      tooltip: worker ? `${tk.status === "pending" ? "Assign" : "Resume"} on ${worker.name}` : "Run task",
                       onClick: () => worker && sendTaskToWorker(worker, tk, snapshot),
                     })
                   );
@@ -725,9 +753,17 @@ export function renderDashboard(view, t) {
               .child(
                 div()
                   .text_size(9.5)
-                  .text_color(selEnv === "prod" ? t.unknown : allTasksDone ? t.done : t.muted)
+                  .text_color(scanOffline || pendingTasks.length > 0 || unreleasedClaims.length > 0 ? t.blocked : selEnv === "prod" ? t.unknown : allTasksDone ? t.done : t.muted)
                   .truncate()
-                  .child(targetHint)
+                  .child(
+                    scanOffline
+                      ? "Terkunci: koneksi offline (status task belum tersinkron)"
+                      : pendingTasks.length > 0
+                        ? `Belum siap: ${pendingTasks.length} task belum selesai`
+                        : unreleasedClaims.length > 0
+                          ? `Belum siap: ${unreleasedClaims.length} claim masih aktif`
+                          : targetHint
+                  )
               )
               // Row 1: Target Environment (auto-adapts to dev_only / prod_only / both)
               .child(
@@ -770,7 +806,7 @@ export function renderDashboard(view, t) {
                       h: 27,
                       size: 9,
                       tooltip: `Prepare release tanpa bump versi${selEnv === "dev" ? " — paling aman untuk DEV" : ""}`,
-                      onClick: () => triggerDeploy("prepare", snapshot, merged, selEnv),
+                      onClick: () => requestDeployConfirm("prepare", snapshot, selEnv),
                     }).flex_1()
                   )
                   .child(
@@ -781,7 +817,7 @@ export function renderDashboard(view, t) {
                       h: 27,
                       size: 9,
                       tooltip: `Bump Minor${bumpHint}`,
-                      onClick: () => triggerDeploy("minor", snapshot, merged, selEnv),
+                      onClick: () => requestDeployConfirm("minor", snapshot, selEnv),
                     }).flex_1()
                   )
                   .child(
@@ -792,7 +828,7 @@ export function renderDashboard(view, t) {
                       h: 27,
                       size: 9,
                       tooltip: `Bump Major${bumpHint}`,
-                      onClick: () => triggerDeploy("major", snapshot, merged, selEnv),
+                      onClick: () => requestDeployConfirm("major", snapshot, selEnv),
                     }).flex_1()
                   )
               );

@@ -3,7 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { shared, setShared } from "herdr";
 import { icon, neoCard, neoButton, neoBadge, statusMeta } from "./ui.js";
 import { computePipelineNodes, SELECTED_NODE_KEY } from "./state.js";
-import { focusWorkerTerminal, autoDispatchTasks, switchCenterView, triggerDeploy } from "./actions.js";
+import { focusWorkerTerminal, autoDispatchTasks, switchCenterView, requestDeployConfirm } from "./actions.js";
 
 const NODE_W = 152;
 const NODE_H = 74;
@@ -337,7 +337,7 @@ export function renderFlowView(view, t) {
                       icon: "rocket",
                       h: 26,
                       size: 9.5,
-                      onClick: () => triggerDeploy("minor", snapshot, merged),
+                      onClick: () => requestDeployConfirm("minor", snapshot),
                     })
                   )
                 )

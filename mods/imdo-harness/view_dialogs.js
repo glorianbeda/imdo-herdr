@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, updateDeployCfg } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, queueAccountCmd, queueDeployCmd, updateDeployCfg } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
 import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
@@ -713,12 +713,234 @@ function renderDeployCfgDialog(view, t, close) {
     );
 }
 
+function renderConfirmDeployDialog(view, t, close) {
+  const p = props() ?? {};
+  const mode = p.mode || "prepare";
+  const targetEnv = p.targetEnv || "none";
+  const deployCmd = p.deployCmd || null;
+  const projectLabel = p.projectName || "workspace";
+  const machineLabel = p.machine || "LOCAL";
+  const curVersion = p.currentVersion || "v0.1.0";
+  const pendingCount = Number(p.pendingCount ?? 0);
+  const totalTasks = Number(p.totalTasks ?? 0);
+  const pendingIds = Array.isArray(p.pendingIds) ? p.pendingIds : [];
+  const unreleasedClaimsCount = Number(p.unreleasedClaimsCount ?? 0);
+  const scanOffline = Boolean(p.scanOffline);
+  const step = Number(view.dlgDeployConfirmStep ?? 1);
+
+  const releaseCmd = mode === "major" ? "/release-publish-mayor" : mode === "minor" ? "/release-publish" : "/release";
+  const modeLabel = mode === "major" ? "MAJOR BUMP" : mode === "minor" ? "MINOR BUMP" : "PREPARE / NO BUMP";
+  const envLabel = targetEnv === "dev" ? "DEV" : targetEnv === "prod" ? "PROD" : "NO DEPLOY";
+  const envCol = targetEnv === "prod" ? t.unknown : targetEnv === "dev" ? t.working : t.muted;
+  const versionEffect =
+    targetEnv === "dev" && mode === "prepare"
+      ? "Tidak menaikkan tag versi resmi PROD"
+      : targetEnv === "dev"
+        ? "Memakai suffix prerelease -dev (mis. vX.Y-dev)"
+        : mode === "prepare"
+          ? "Menyusun CHANGELOG tanpa membuat tag versi baru"
+          : mode === "major"
+            ? "Menaikkan versi MAJOR resmi + tag & push Git"
+            : "Menaikkan versi MINOR resmi + tag & push Git";
+  const hasRisk = scanOffline || pendingCount > 0 || unreleasedClaimsCount > 0 || targetEnv === "prod" || mode === "major";
+  const accentCol = step === 2 ? t.unknown : hasRisk ? t.blocked : t.done;
+
+  return v_flex()
+    .size_full()
+    .bg(t.surface)
+    .p(16)
+    .gap(11)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(icon("rocket", 16, accentCol))
+            .child(
+              div()
+                .text_size(13.5)
+                .font_bold()
+                .text_color(t.foreground)
+                .child(step === 2 ? "KONFIRMASI AKHIR DEPLOYER" : "KONFIRMASI DEPLOYER")
+            )
+        )
+        .child(neoBadge(`${step}/2`, accentCol, "#0b0c12", { h: 19, px: 7, size: 9 }))
+    )
+    // Action Summary Card
+    .child(
+      v_flex()
+        .p(10)
+        .gap(6)
+        .rounded(10)
+        .bg(t.canvas)
+        .border_2()
+        .border_color(accentCol)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(div().text_size(10.5).text_color(t.dim).child("TARGET"))
+            .child(
+              h_flex()
+                .items_center()
+                .gap(5)
+                .child(neoBadge(machineLabel, t.raised, t.foreground, { border: t.border, h: 17, px: 5, size: 8.5 }))
+                .child(div().text_size(11).font_bold().text_color(t.foreground).child(projectLabel))
+            )
+        )
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(div().text_size(10.5).text_color(t.dim).child("ENVIRONMENT"))
+            .child(
+              h_flex()
+                .items_center()
+                .gap(5)
+                .child(neoBadge(envLabel, envCol, "#0b0c12", { h: 17, px: 6, size: 8.5 }))
+                .when(Boolean(deployCmd), (el) => el.child(div().text_size(10).text_color(t.muted).child(deployCmd)))
+            )
+        )
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(div().text_size(10.5).text_color(t.dim).child("AKSI / VERSI"))
+            .child(
+              h_flex()
+                .items_center()
+                .gap(5)
+                .child(neoBadge(modeLabel, mode === "major" ? t.unknown : t.accent, "#0b0c12", { h: 17, px: 6, size: 8.5 }))
+                .child(div().text_size(10.5).font_bold().text_color(t.foreground).child(curVersion))
+            )
+        )
+        .child(div().text_size(9.5).text_color(t.muted).child(`${releaseCmd} · ${versionEffect}`))
+    )
+    // Safety / Readiness Checks
+    .child(
+      v_flex()
+        .p(9)
+        .gap(5)
+        .rounded(9)
+        .bg(scanOffline || pendingCount > 0 || unreleasedClaimsCount > 0 ? "#2e161d" : "#16240c")
+        .border_1()
+        .border_color(scanOffline || pendingCount > 0 || unreleasedClaimsCount > 0 ? t.unknown : t.done)
+        .when(scanOffline, (el) =>
+          el.child(div().text_size(10).font_bold().text_color(t.unknown).child("• Koneksi offline — status task belum tersinkron terbaru!"))
+        )
+        .when(pendingCount > 0, (el) =>
+          el.child(
+            div()
+              .text_size(10)
+              .font_bold()
+              .text_color(t.blocked)
+              .child(`• Masih ada ${pendingCount} task belum selesai${pendingIds.length > 0 ? ` (${pendingIds.join(", ")}${pendingCount > pendingIds.length ? ", ..." : ""})` : ""}`)
+          )
+        )
+        .when(unreleasedClaimsCount > 0, (el) =>
+          el.child(
+            div()
+              .text_size(10)
+              .font_bold()
+              .text_color(t.blocked)
+              .child(`• Masih ada ${unreleasedClaimsCount} claim aktif di .imdo/claims.json belum dilepas`)
+          )
+        )
+        .when(!scanOffline && pendingCount === 0 && unreleasedClaimsCount === 0, (el) =>
+          el.child(
+            div()
+              .text_size(10)
+              .font_bold()
+              .text_color(t.done)
+              .child(totalTasks > 0 ? `• Pre-check lokal aman (${totalTasks}/${totalTasks} task selesai, 0 claim aktif).` : "• Tidak ada task aktif atau claim menggantung terdeteksi.")
+          )
+        )
+    )
+    // Step 2 explicit double-confirm prompt
+    .child(
+      div()
+        .flex_1()
+        .p(9)
+        .rounded(9)
+        .bg(step === 2 ? "#33141c" : t.raised)
+        .border_1()
+        .border_color(step === 2 ? t.unknown : t.border)
+        .text_size(10.5)
+        .font_semibold()
+        .text_color(step === 2 ? t.unknown : t.muted)
+        .child(
+          step === 2
+            ? `Konfirmasi ke-2 (FINAL): Yakin benar-benar mau menjalankan ${releaseCmd} ke ${envLabel} pada ${projectLabel}?`
+            : `Langkah 1 dari 2: Periksa target environment, mode rilis, dan status task di atas sebelum lanjut ke konfirmasi akhir.`
+        )
+    )
+    // Buttons
+    .child(
+      h_flex()
+        .flex_none()
+        .justify_between()
+        .items_center()
+        .gap(8)
+        .child(
+          h_flex()
+            .gap(6)
+            .child(neoButton("dlg-dep-cancel", "BATAL", t, { h: 32, px: 12, onClick: close }))
+            .when(step === 2, (el) =>
+              el.child(
+                neoButton("dlg-dep-back", "KEMBALI", t, {
+                  h: 32,
+                  px: 10,
+                  onClick: (_e, cx) => {
+                    view.dlgDeployConfirmStep = 1;
+                    cx.notify();
+                  },
+                })
+              )
+            )
+        )
+        .child(
+          step === 1
+            ? neoButton("dlg-dep-step1", "LANJUT (1/2) ->", t, {
+                solid: true,
+                bg: t.blocked,
+                fg: "#0b0c12",
+                h: 32,
+                px: 14,
+                onClick: (_e, cx) => {
+                  view.dlgDeployConfirmStep = 2;
+                  cx.notify();
+                },
+              })
+            : neoButton("dlg-dep-step2", "YA, JALANKAN (2/2)", t, {
+                solid: true,
+                bg: targetEnv === "prod" || mode === "major" ? t.unknown : t.done,
+                fg: "#0b0c12",
+                icon: "rocket",
+                h: 32,
+                px: 14,
+                onClick: () => {
+                  queueDeployCmd({ mode, env: targetEnv, machine: p.machine ?? null });
+                  close();
+                },
+              })
+        )
+    );
+}
+
 export function renderDialog(view, t) {
   const p = props();
   const kind = p?.kind ?? "add_note";
   const close = () => p?.overlay && closeOverlay(p.overlay);
 
   if (kind === "account") return renderAccountDialog(t, close);
+  if (kind === "confirm_deploy") return renderConfirmDeployDialog(view, t, close);
   if (kind === "deploy_cfg") return renderDeployCfgDialog(view, t, close);
   if (kind === "switch_machine") return renderSwitchMachine(t, close);
   if (kind === "switch_dir") return renderSwitchDir(view, t, close);

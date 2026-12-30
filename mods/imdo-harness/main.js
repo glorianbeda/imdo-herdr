@@ -1,7 +1,7 @@
 import { View } from "gpui-kit";
 import { InputState, TextareaState } from "gpui-base";
 import { props, theme, shared, window, checking, notify, closeOverlay } from "herdr";
-import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers, ACCOUNT_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals } from "./actions.js";
+import { getRetryQueue, getNoteDraft, saveNoteDraft, clearAllWorkers, ACCOUNT_CMD_KEY, DEPLOY_CMD_KEY, logoutAgy, startAgyLogin, restartAllAgyTerminals, triggerDeploy } from "./actions.js";
 import { loadSnapshot, mergeLiveWorkers, defaultWorkers, defaultState, resolveProjectDir, REV_KEY } from "./state.js";
 import { refreshQuota, refreshModels, getActiveMachine, activeMachineKey } from "./quota.js";
 import { renderWorkersSidebar } from "./view_workers.js";
@@ -21,6 +21,8 @@ export default class ImdoHarness extends View {
     this.lastDir = "";
     this.lastMachine = "";
     this.lastAccountCmdId = String(shared(ACCOUNT_CMD_KEY)?.id ?? "");
+    this.lastDeployCmdId = String(shared(DEPLOY_CMD_KEY)?.id ?? "");
+    this.dlgDeployConfirmStep = 1;
     this.notePriority = "med";
     this.dlgTrack = "A";
     this.logKindFilter = "all";
@@ -31,11 +33,17 @@ export default class ImdoHarness extends View {
       notes: [],
       discussions: [],
       workers: defaultWorkers(),
+      claims: [],
+      unreleasedClaims: [],
+      conflicts: [],
       state: defaultState(),
       tasks: [],
       trackers: [],
       activeFolder: null,
       deployEnvs: { hasDev: false, devHint: "", hasProd: false, prodHint: "" },
+      scanOffline: false,
+      scanError: null,
+      lastScanAt: null,
     };
     this.mergedWorkers = mergeLiveWorkers(this.snapshot.workers, []);
 
@@ -202,6 +210,13 @@ export default class ImdoHarness extends View {
               restartAfter: cmd.restartAfter !== false,
             });
           }
+        });
+      }
+      const dCmd = shared(DEPLOY_CMD_KEY);
+      if (dCmd && typeof dCmd === "object" && dCmd.id && dCmd.id !== this.lastDeployCmdId) {
+        this.lastDeployCmdId = dCmd.id;
+        cx.spawn(async () => {
+          await triggerDeploy(dCmd.mode || "prepare", this.snapshot, this.mergedWorkers, dCmd.env ?? null);
         });
       }
     }

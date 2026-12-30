@@ -17,10 +17,13 @@ function findNode(node, id) {
   return null;
 }
 
-function navPill(id, label, iconName, viewId, activeView, t, count = 0) {
+function navPill(id, label, iconName, viewId, activeView, t, count = 0, badgeOpts = null) {
   const active = activeView === viewId;
   const bg = active ? (t.accent ?? "#a78bfa") : (t.raised ?? "#212536");
   const fg = active ? "#0b0c12" : (t.muted ?? "#a7afc9");
+  const badgeLabel = badgeOpts?.text ?? (count > 0 ? String(count) : "");
+  const badgeBg = active ? "#0b0c12" : (badgeOpts?.bg ?? t.blocked);
+  const badgeFg = active ? "#ffffff" : (badgeOpts?.fg ?? "#0b0c12");
   return h_flex()
     .id(id)
     .h(30)
@@ -44,7 +47,7 @@ function navPill(id, label, iconName, viewId, activeView, t, count = 0) {
     .on_click(() => switchCenterView(viewId))
     .child(icon(iconName, 12, fg))
     .child(div().child(label))
-    .when(count > 0, (el) => el.child(neoBadge(String(count), active ? "#0b0c12" : t.blocked, active ? "#ffffff" : "#0b0c12", { h: 15, px: 4, size: 8.5 })));
+    .when(Boolean(badgeLabel), (el) => el.child(neoBadge(badgeLabel, badgeBg, badgeFg, { h: 15, px: 4, size: 8.5 })));
 }
 
 export function renderTabsBar(view, t) {
@@ -54,7 +57,17 @@ export function renderTabsBar(view, t) {
   const activeView = stackNode?.active ?? shared(VIEW_KEY) ?? "terminal-view";
   const pendingNotes = (view.snapshot?.notes ?? []).filter((n) => n.status === "raw").length;
   const awaitingDiscs = (view.snapshot?.discussions ?? []).filter((d) => d.status === "awaiting_user").length;
-  const pendingTasks = (view.snapshot?.tasks ?? []).filter((tk) => tk.status !== "completed").length;
+  const tasks = view.snapshot?.tasks ?? [];
+  const pendingTasks = tasks.filter((tk) => tk.status !== "completed").length;
+  const hasUntrackedActive = (view.mergedWorkers ?? []).some((w) => !w.unmanaged && w.liveWorkingUntracked);
+  const scanOffline = Boolean(view.snapshot?.scanOffline);
+  const kanbanBadge = scanOffline && pendingTasks === 0
+    ? { text: "!", bg: t.unknown, fg: "#0b0c12" }
+    : pendingTasks === 0 && hasUntrackedActive
+      ? { text: "LIVE", bg: t.working, fg: "#0b0c12" }
+      : scanOffline
+        ? { text: `${pendingTasks}!`, bg: t.unknown, fg: "#0b0c12" }
+        : null;
   const w = window();
 
   return h_flex()
@@ -71,7 +84,7 @@ export function renderTabsBar(view, t) {
         .gap(5)
         .flex_none()
         .child(navPill("nav-term", "TERM", "terminal", "terminal-view", activeView, t))
-        .child(navPill("nav-kanban", "KANBAN", "kanban", "kanban-view", activeView, t, pendingTasks))
+        .child(navPill("nav-kanban", "KANBAN", "kanban", "kanban-view", activeView, t, pendingTasks, kanbanBadge))
         .child(navPill("nav-discuss", "NOTES", "notes", "discuss-view", activeView, t, pendingNotes + awaitingDiscs))
         .child(navPill("nav-flow", "FLOW", "flow", "flow-view", activeView, t))
         .child(navPill("nav-logs", "LOGS", "gauge", "logs-view", activeView, t))

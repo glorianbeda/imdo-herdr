@@ -31,7 +31,10 @@ export function statusMeta(status, t) {
   if (s === "working" || s === "in_progress" || s === "running") {
     return { label: "WORKING", color: t.working ?? "#22d3ee", bg: "#0e2b33", ink: "#0b0c12" };
   }
-  if (s === "blocked" || s === "awaiting_user" || s === "discussing") {
+  if (s === "interrupted" || s === "disconnected" || s === "stale") {
+    return { label: s === "stale" ? "STALE" : "RETRY", color: t.unknown ?? "#fb7185", bg: "#33141c", ink: "#0b0c12" };
+  }
+  if (s === "blocked" || s === "awaiting_user" || s === "discussing" || s === "incomplete" || s === "partial") {
     return { label: s === "awaiting_user" ? "CHOOSE" : s === "discussing" ? "DISCUSS" : "BLOCKED", color: t.blocked ?? "#facc15", bg: "#2e270c", ink: "#0b0c12" };
   }
   if (s === "done" || s === "completed" || s === "decided" || s === "planned") {
