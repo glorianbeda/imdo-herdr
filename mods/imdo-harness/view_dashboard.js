@@ -88,21 +88,42 @@ export function renderDashboard(view, t) {
                   )
                 )
             )
-            .when(Boolean(q.accountEmail), (el) =>
-              el.child(
-                h_flex()
-                  .px(7)
-                  .py(3)
-                  .rounded(6)
-                  .bg(t.canvas)
-                  .border_1()
-                  .border_color(t.border)
-                  .items_center()
-                  .justify_between()
-                  .gap(6)
-                  .child(div().text_size(9).font_bold().text_color(t.dim).child(activeMachine ? activeMachine : "LOCAL"))
-                  .child(div().text_size(10).font_bold().text_color(t.accent).truncate().child(q.accountEmail))
-              )
+            .child(
+              h_flex()
+                .px(7)
+                .py(4)
+                .rounded(7)
+                .bg(t.canvas)
+                .border_1()
+                .border_color(t.border)
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .gap(6)
+                    .min_w_0()
+                    .flex_1()
+                    .child(div().text_size(9).font_bold().text_color(t.dim).flex_none().child(activeMachine ? activeMachine : "LOCAL"))
+                    .child(div().text_size(10).font_bold().text_color(q.accountEmail ? t.accent : t.dim).truncate().child(q.accountEmail || "Not signed in"))
+                )
+                .child(
+                  neoButton("dash-account-btn", "AKUN", t, {
+                    h: 20,
+                    px: 7,
+                    size: 8.5,
+                    tooltip: "Login / Logout / Ganti Akun Antigravity & restart semua terminal",
+                    onClick: () =>
+                      openOverlay({
+                        mod: "imdo-harness",
+                        kind: "dialog",
+                        width: 470,
+                        height: 410,
+                        props: { role: "dialog", kind: "account" },
+                      }),
+                  })
+                )
             )
             .when(buckets.length === 0, (el) =>
               el.child(

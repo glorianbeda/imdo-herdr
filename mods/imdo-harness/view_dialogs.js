@@ -2,9 +2,9 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Textarea } from "gpui-base";
 import { closeOverlay, props, machines, spaces, run, pickFolder, setShared, shared, notify } from "herdr";
 import { icon, neoButton, neoBadge } from "./ui.js";
-import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft } from "./actions.js";
+import { addRawNote, updateNote, addWorker, updateWorker, removeWorker, saveNoteDraft, clearNoteDraft, hasNoteDraft, logoutAgy, startAgyLogin, restartAllAgyTerminals } from "./actions.js";
 import { CUSTOM_DIR_KEY, bumpRev } from "./state.js";
-import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine } from "./quota.js";
+import { getAvailableModels, getModelConfig, setModelForScope, refreshModels, shortModelLabel, getActiveMachine, getQuota, refreshQuota } from "./quota.js";
 
 function renderSwitchMachine(t, close) {
   const machList = machines();
@@ -433,11 +433,170 @@ function renderPickModel(view, t, close) {
     .child(h_flex().justify_end().child(neoButton("dlg-mod-close", "CLOSE", t, { h: 28, onClick: close })));
 }
 
+function renderAccountDialog(t, close) {
+  const activeMachine = getActiveMachine();
+  const isRemote = Boolean(activeMachine);
+  const q = getQuota(activeMachine);
+  const weekly = q.buckets?.find((b) => b.window === "weekly");
+  const fiveH = q.buckets?.find((b) => b.window === "5h");
+
+  return v_flex()
+    .size_full()
+    .min_h(0)
+    .bg(t.surface)
+    .p(16)
+    .gap(11)
+    .child(
+      h_flex()
+        .items_center()
+        .justify_between()
+        .child(
+          h_flex()
+            .items_center()
+            .gap(7)
+            .child(icon("gauge", 16, t.accent))
+            .child(div().text_size(14).font_bold().text_color(t.foreground).child("AKUN ANTIGRAVITY"))
+        )
+        .child(neoBadge(isRemote ? activeMachine : "LOCAL", isRemote ? t.working : t.done, "#0b0c12", { h: 19, px: 7, size: 9 }))
+    )
+    // Current account card
+    .child(
+      v_flex()
+        .p(11)
+        .gap(6)
+        .rounded(11)
+        .bg(t.canvas)
+        .border_t_2()
+        .border_l_2()
+        .border_r(3)
+        .border_b(4)
+        .border_color(t.border)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_size(10).font_bold().text_color(t.dim).child("AKUN AKTIF"))
+            .child(
+              h_flex()
+                .gap(5)
+                .child(neoBadge(`WK ${weekly?.pct != null ? `${Math.round(weekly.pct)}%` : "--"}`, t.done, "#0b0c12", { h: 16, px: 5, size: 8.5 }))
+                .child(neoBadge(`5H ${fiveH?.pct != null ? `${Math.round(fiveH.pct)}%` : "--"}`, t.working, "#0b0c12", { h: 16, px: 5, size: 8.5 }))
+            )
+        )
+        .child(div().text_size(13.5).font_bold().text_color(t.accent).child(q.accountEmail || "Belum terdeteksi / belum login"))
+        .child(
+          div()
+            .text_size(9.5)
+            .text_color(t.muted)
+            .child("Saat ganti akun berhasil, semua tab worker agy di mesin ini otomatis ditutup & dibuka ulang memakai akun baru.")
+        )
+    )
+    // Actions
+    .child(
+      v_flex()
+        .gap(8)
+        .child(
+          neoButton("acc-switch", "GANTI AKUN (LOGOUT → LOGIN → RESTART)", t, {
+            solid: true,
+            bg: t.solid,
+            fg: t.solid_foreground,
+            icon: "refresh",
+            h: 36,
+            size: 10.5,
+            onClick: () => {
+              close();
+              startAgyLogin(activeMachine, { noBrowser: isRemote, logoutFirst: true, restartAfter: true });
+            },
+          }).w_full()
+        )
+        .child(
+          h_flex()
+            .gap(7)
+            .child(
+              neoButton("acc-login-browser", "LOGIN (BROWSER)", t, {
+                solid: true,
+                bg: t.accent,
+                fg: "#0b0c12",
+                h: 32,
+                size: 10,
+                onClick: () => {
+                  close();
+                  startAgyLogin(activeMachine, { noBrowser: false, logoutFirst: false, restartAfter: true });
+                },
+              }).flex_1()
+            )
+            .child(
+              neoButton("acc-login-code", "LOGIN (URL / KODE)", t, {
+                solid: true,
+                bg: t.working,
+                fg: "#0b0c12",
+                h: 32,
+                size: 10,
+                onClick: () => {
+                  close();
+                  startAgyLogin(activeMachine, { noBrowser: true, logoutFirst: false, restartAfter: true });
+                },
+              }).flex_1()
+            )
+        )
+        .child(
+          h_flex()
+            .gap(7)
+            .child(
+              neoButton("acc-logout", "LOGOUT", t, {
+                solid: true,
+                bg: t.unknown,
+                fg: "#0b0c12",
+                h: 30,
+                size: 10,
+                onClick: (_e, cx) => {
+                  cx.spawn(async () => {
+                    await logoutAgy(activeMachine);
+                    cx.notify();
+                  });
+                },
+              }).flex_1()
+            )
+            .child(
+              neoButton("acc-restart-tabs", "RESTART SEMUA TAB AGY", t, {
+                h: 30,
+                size: 9.5,
+                onClick: () => {
+                  close();
+                  restartAllAgyTerminals(activeMachine, { skipLoginTab: true });
+                },
+              }).flex_1()
+            )
+        )
+    )
+    .child(
+      h_flex()
+        .justify_between()
+        .items_center()
+        .pt(2)
+        .child(
+          neoButton("acc-refresh-q", "REFRESH KUOTA", t, {
+            icon: "refresh",
+            h: 28,
+            size: 9.5,
+            onClick: (_e, cx) => {
+              cx.spawn(async (cx) => {
+                await refreshQuota({ force: true, machine: activeMachine });
+                cx.notify();
+              });
+            },
+          })
+        )
+        .child(neoButton("acc-close", "TUTUP", t, { h: 28, onClick: close }))
+    );
+}
+
 export function renderDialog(view, t) {
   const p = props();
   const kind = p?.kind ?? "add_note";
   const close = () => p?.overlay && closeOverlay(p.overlay);
 
+  if (kind === "account") return renderAccountDialog(t, close);
   if (kind === "switch_machine") return renderSwitchMachine(t, close);
   if (kind === "switch_dir") return renderSwitchDir(view, t, close);
   if (kind === "pick_model") return renderPickModel(view, t, close);

@@ -1,6 +1,6 @@
 import { run, hc, exec, notify, shared, setShared, agents, spaces } from "herdr";
 import { writeImdoJson, bumpRev, ACTIVE_VIEW_KEY, SELECTED_DISC_KEY } from "./state.js";
-import { resolveModelForTrack, shortModelLabel, getQuota } from "./quota.js";
+import { resolveModelForTrack, shortModelLabel, getQuota, refreshQuota, refreshModels } from "./quota.js";
 import { formatResetCountdown } from "./ui.js";
 
 export const RUN_MODE_KEY = "imdo.runMode"; // "reuse" (default) | "headless"
@@ -129,6 +129,157 @@ export function focusWorkerTerminal(worker) {
     run("agent.focus", { terminal: worker.terminal });
   } else if (worker.pane) {
     run("pane.focus", { pane: worker.pane });
+  }
+}
+
+/** Checks whether agy is currently signed in on the given machine (exit 0 = signed in). */
+export async function checkAgyAuthStatus(targetMachine = null) {
+  try {
+    const res = await exec(
+      "bash",
+      ["-c", 'export PATH="$HOME/.local/bin:$PATH"; agy login --status'],
+      { on: targetMachine || null, timeout: 10000 }
+    );
+    return { signedIn: res.code === 0, detail: (res.stdout || res.stderr || "").trim() };
+  } catch (e) {
+    return { signedIn: false, detail: String(e?.message ?? e).slice(0, 120) };
+  }
+}
+
+/** Logs out Antigravity on the target machine via official `agy logout`. */
+export async function logoutAgy(targetMachine = null) {
+  try {
+    const res = await exec(
+      "bash",
+      ["-c", 'export PATH="$HOME/.local/bin:$PATH"; agy logout'],
+      { on: targetMachine || null, timeout: 15000 }
+    );
+    await refreshQuota({ force: true, machine: targetMachine });
+    notify({
+      title: res.code === 0 ? `Logged out (${targetMachine ?? "local"})` : "Logout warning",
+      body: (res.stdout || res.stderr || "Credentials cleared.").trim().slice(0, 100),
+      level: res.code === 0 ? "success" : "warning",
+      timeout: 3500,
+    });
+    return res.code === 0;
+  } catch (e) {
+    notify({ title: "Logout failed", body: String(e?.message ?? e).slice(0, 100), level: "error", timeout: 4000 });
+    return false;
+  }
+}
+
+/** Cleanly exits & reopens every live `agy` agent tab on the target machine so all workers switch to the new account! */
+export async function restartAllAgyTerminals(targetMachine = null, { skipLoginTab = true } = {}) {
+  const mk = targetMachine ?? null;
+  const activeSpace = spaces().find((s) => (s.machine ?? null) === mk && s.active) ?? spaces().find((s) => (s.machine ?? null) === mk) ?? null;
+  const targets = agents().filter((a) => {
+    if (machineOf(a.address) !== mk) return false;
+    const isAgy = String(a.program?.key ?? a.app ?? "").toLowerCase().includes("antigravity") || String(a.app ?? "").toLowerCase().includes("agy");
+    if (!isAgy) return false;
+    if (skipLoginTab && /agy\s+login/i.test(a.tab_name ?? "")) return false;
+    return true;
+  });
+
+  if (targets.length === 0) {
+    notify({
+      title: "Tidak ada terminal agy untuk di-restart",
+      body: `Mesin ${mk ?? "local"} tidak punya tab agy aktif.`,
+      level: "info",
+      timeout: 3000,
+    });
+    return 0;
+  }
+
+  // Snapshot unique tabs (preserving tab name, space, and guessed track model)
+  const seenTabs = new Set();
+  const plan = [];
+  for (const a of targets) {
+    if (seenTabs.has(a.tab)) continue;
+    seenTabs.add(a.tab);
+    const tn = String(a.tab_name ?? "Agent");
+    const trackMatch = tn.match(/·\s*(discuss|deploy|A|B|C)\b/i);
+    const scope = trackMatch ? trackMatch[1].replace(/^a|b|c$/i, (m) => m.toUpperCase()).toLowerCase() : "default";
+    const normScope = ["a", "b", "c"].includes(scope) ? scope.toUpperCase() : scope;
+    const model = resolveModelForTrack(normScope);
+    plan.push({
+      tabId: a.tab,
+      spaceId: a.space || activeSpace?.id || undefined,
+      name: tn,
+      model,
+    });
+  }
+
+  // Close old tabs cleanly (exits old account process) then reopen fresh agy tabs with the same name & model!
+  for (const item of plan) {
+    run("tab.close", { id: item.tabId, confirmed: true });
+  }
+  // Brief non-blocking yield so core finishes closing old tabs before reopening fresh ones
+  await exec("bash", ["-c", "sleep 0.8"], { timeout: 3000 }).catch(() => {});
+
+  for (const item of plan) {
+    const argv = ["agy"];
+    if (item.model) argv.push("--model", item.model);
+    run("tab.new", {
+      name: item.name,
+      space: item.spaceId,
+      argv,
+      focus: false,
+    });
+  }
+
+  await Promise.all([
+    refreshQuota({ force: true, machine: mk }),
+    refreshModels(mk),
+  ]);
+  notify({
+    title: `Restarted ${plan.length} agent tab(s)`,
+    body: `Semua terminal agy di ${mk ?? "local"} dibuka ulang dengan akun aktif baru.`,
+    level: "success",
+    timeout: 4500,
+  });
+  return plan.length;
+}
+
+/** Launches official `agy login` (or `--no-browser` for remote VPS) and optionally auto-restarts all agy tabs once signed in! */
+export async function startAgyLogin(targetMachine = null, { noBrowser = false, logoutFirst = false, restartAfter = true } = {}) {
+  const mk = targetMachine ?? null;
+  if (logoutFirst) {
+    await logoutAgy(mk);
+  }
+  const argv = noBrowser ? ["agy", "login", "--no-browser"] : ["agy", "login"];
+  const activeSpace = spaces().find((s) => (s.machine ?? null) === mk && s.active) ?? spaces().find((s) => (s.machine ?? null) === mk) ?? null;
+
+  run("tab.new", {
+    name: "AGY Login",
+    space: activeSpace?.id || undefined,
+    argv,
+    focus: true,
+  });
+  switchCenterView("terminal-view");
+  notify({
+    title: logoutFirst ? "Switching account..." : "Opening Antigravity login...",
+    body: noBrowser ? "Buka URL di tab AGY Login lalu paste kodenya." : "Selesaikan login di browser lalu kembali ke Herdr.",
+    level: "info",
+    timeout: 5000,
+  });
+
+  if (restartAfter) {
+    // Poll `agy login --status` gently until sign-in completes (max 3 min), then auto-restart all agy tabs!
+    const prevEmail = getQuota(mk)?.accountEmail ?? null;
+    void (async () => {
+      for (let i = 0; i < 60; i++) {
+        await exec("bash", ["-c", "sleep 3"], { timeout: 5000 }).catch(() => {});
+        const st = await checkAgyAuthStatus(mk);
+        if (st.signedIn) {
+          const qNow = await refreshQuota({ force: true, machine: mk });
+          // If logoutFirst, any signed-in result means login completed; otherwise trigger when email changed.
+          if (logoutFirst || !prevEmail || (qNow?.accountEmail && qNow.accountEmail !== prevEmail)) {
+            await restartAllAgyTerminals(mk, { skipLoginTab: true });
+            return;
+          }
+        }
+      }
+    })();
   }
 }
 
